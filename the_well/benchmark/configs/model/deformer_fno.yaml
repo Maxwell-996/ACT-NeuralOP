@@ -1,0 +1,5 @@
+_target_: the_well.benchmark.models.Deformer_FNO
+modes1: 48
+modes2: 48
+hidden_channels: 64
+#num_blocks: [1, 1, 1, 1]
