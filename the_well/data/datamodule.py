@@ -3,7 +3,7 @@ import warnings
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Literal, Optional
 
-from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.data import DataLoader, DistributedSampler, Subset
 
 from the_well.data.augmentation import Augmentation
 from the_well.data.datasets import WellDataset
@@ -78,6 +78,9 @@ class WellDataModule(AbstractDataModule):
             Additional keyword arguments to pass to each dataset, as a dict of dicts.
         storage_kwargs:
             Storage options passed to fsspec for accessing the raw data.
+        train_sample_fraction:
+            If in ``(0, 1)``, use only the **first** ``max(1, int(len * fraction))`` samples
+            of the training split (deterministic prefix). ``1.0`` uses the full training set.
     """
 
     def __init__(
@@ -107,6 +110,7 @@ class WellDataModule(AbstractDataModule):
             ]
         ] = None,
         storage_kwargs: Optional[Dict] = None,
+        train_sample_fraction: float = 1.0,
     ):
         with warnings.catch_warnings():
             warnings.simplefilter("always")  # Ensure warnings are always displayed
@@ -157,6 +161,19 @@ class WellDataModule(AbstractDataModule):
                 else {}
             ),
         )
+        frac = float(train_sample_fraction)
+        if frac < 1.0:
+            if frac <= 0.0:
+                raise ValueError(
+                    f"train_sample_fraction must be positive, got {train_sample_fraction!r}"
+                )
+            n_full = len(self.train_dataset)
+            n_take = max(1, min(n_full, int(n_full * frac)))
+            self.train_dataset = Subset(self.train_dataset, list(range(n_take)))
+            logger.info(
+                "Training on a prefix of the train split: "
+                f"{n_take}/{n_full} samples (train_sample_fraction={frac})."
+            )
         self.val_dataset = WellDataset(
             well_base_path=well_base_path,
             well_dataset_name=well_dataset_name,
@@ -247,6 +264,14 @@ class WellDataModule(AbstractDataModule):
         self.world_size = world_size
         self.data_workers = data_workers
         self.rank = rank
+
+    @property
+    def train_dataset_core(self):
+        """The underlying training :class:`~the_well.data.datasets.WellDataset` (unwraps :class:`Subset`)."""
+        ds = self.train_dataset
+        if isinstance(ds, Subset):
+            return ds.dataset
+        return ds
 
     @property
     def is_distributed(self) -> bool:

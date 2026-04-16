@@ -1,0 +1,13 @@
+# @package _global_
+defaults:
+  - /data: turbulent_radiative_layer_3D
+  - /model: deformer_fno3d
+  - /lr_scheduler: step_lr
+
+trainer:
+  loss_fn:
+    _target_: the_well.benchmark.metrics.H1RelLoss
+  lambda_tv: 0.01
+  formatter: channels_first_default
+
+name: deformer_fno3d

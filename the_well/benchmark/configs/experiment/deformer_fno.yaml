@@ -2,11 +2,15 @@
 defaults:
   - /data: active_matter
   - /model: deformer_fno
-  - /lr_scheduler: cosine_with_warmup
+  - /lr_scheduler: step_lr
+
+data:
+  train_sample_fraction: 0.2
 
 trainer:
   loss_fn:
     _target_: the_well.benchmark.metrics.MSE
+  lambda_tv: 0.01
   formatter: channels_first_default
 
 name: deformer_fno

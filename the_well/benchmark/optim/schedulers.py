@@ -8,8 +8,26 @@ import math
 import warnings
 from typing import List
 
+import torch
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import _LRScheduler
+
+
+class BenchmarkStepLR(torch.optim.lr_scheduler.StepLR):
+    """Same as ``torch.optim.lr_scheduler.StepLR(optimizer, step_size, gamma)``, but
+    tolerates extra kwargs from ``train.py`` (``max_epochs``, ``warmup_start_lr``,
+    ``eta_min``) when Hydra instantiates the scheduler.
+    """
+
+    def __init__(
+        self,
+        optimizer: Optimizer,
+        step_size: int = 10,
+        gamma: float = 0.1,
+        last_epoch: int = -1,
+        **kwargs,
+    ) -> None:
+        super().__init__(optimizer, step_size, gamma, last_epoch)
 
 
 class LinearWarmupCosineAnnealingLR(_LRScheduler):

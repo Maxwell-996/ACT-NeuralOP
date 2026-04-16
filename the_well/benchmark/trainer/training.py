@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 import tqdm
 import wandb
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 
 from the_well.benchmark.metrics import (
@@ -17,6 +18,7 @@ from the_well.benchmark.metrics import (
     validation_metric_suite,
     validation_plots,
 )
+from the_well.benchmark.metrics.disp_tv import tv_loss_disps
 from the_well.data.data_formatter import (
     DefaultChannelsFirstFormatter,
     DefaultChannelsLastFormatter,
@@ -34,6 +36,12 @@ def param_norm(parameters):
         for p in parameters:
             total_norm += p.pow(2).sum().item()
         return total_norm**0.5
+
+
+def _set_dist_sampler_epoch(dataloader: DataLoader, epoch: int) -> None:
+    sampler = getattr(dataloader, "sampler", None)
+    if sampler is not None and hasattr(sampler, "set_epoch"):
+        sampler.set_epoch(epoch)
 
 
 class Trainer:
@@ -56,6 +64,8 @@ class Trainer:
         short_validation_length: int,
         make_rollout_videos: bool,
         num_time_intervals: int,
+        *,
+        lambda_tv: float = 0.0,
         lr_scheduler: Optional[torch.optim.lr_scheduler._LRScheduler] = None,
         device=torch.device("cuda"),
         is_distributed: bool = False,
@@ -98,6 +108,9 @@ class Trainer:
                 A boolean flag to trigger the creation of videos during long rollout validation
             num_time_intervals:
                 The number of time intervals to split the loss over
+            lambda_tv:
+                Weight for displacement smoothness (see ``the_well.benchmark.metrics.disp_tv``).
+                Only applied during training when the model returns ``(prediction, disps)``.
             lr_scheduler:
                 A Pytorch learning rate scheduler to update the learning rate during training
             device:
@@ -121,7 +134,8 @@ class Trainer:
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
         self.loss_fn = loss_fn
-        self.is_delta = isinstance(datamodule.train_dataset, DeltaWellDataset)
+        self.lambda_tv = float(lambda_tv)
+        self.is_delta = isinstance(datamodule.train_dataset_core, DeltaWellDataset)
         self.validation_suite = validation_metric_suite + [self.loss_fn]
         self.max_epoch = epochs
         self.checkpoint_frequency = checkpoint_frequency
@@ -139,10 +153,10 @@ class Trainer:
         self.is_distributed = is_distributed
         self.best_val_loss = None
         self.starting_val_loss = float("inf")
-        self.dset_metadata = self.datamodule.train_dataset.metadata
+        self.dset_metadata = self.datamodule.train_dataset_core.metadata
         self.dset_norm = None
-        if self.datamodule.train_dataset.use_normalization:
-            self.dset_norm = self.datamodule.train_dataset.norm
+        if self.datamodule.train_dataset_core.use_normalization:
+            self.dset_norm = self.datamodule.train_dataset_core.norm
         if formatter == "channels_first_default":
             self.formatter = DefaultChannelsFirstFormatter(self.dset_metadata)
         elif formatter == "channels_last_default":
@@ -150,12 +164,27 @@ class Trainer:
         if len(checkpoint_path) > 0:
             self.load_checkpoint(checkpoint_path)
 
+    def _unwrap_model(self) -> torch.nn.Module:
+        return self.model.module if isinstance(self.model, DDP) else self.model
+
+    def _is_primary_process(self) -> bool:
+        if not self.is_distributed:
+            return True
+        return dist.is_initialized() and dist.get_rank() == 0
+
+    def _wandb_log(self, data: dict, step: int | None = None) -> None:
+        if not self._is_primary_process():
+            return
+        wandb.log(data, step=step)
+
     def save_model(self, epoch: int, validation_loss: float, output_path: str):
         """Save the model checkpoint."""
+        if self.is_distributed and dist.is_initialized() and dist.get_rank() != 0:
+            return
         torch.save(
             {
                 "epoch": epoch,
-                "model_state_dict": self.model.state_dict(),
+                "model_state_dict": self._unwrap_model().state_dict(),
                 "optimizer_state_dit": self.optimizer.state_dict(),
                 "validation_loss": validation_loss,
                 "best_validation_loss": self.best_val_loss,
@@ -168,7 +197,7 @@ class Trainer:
         logger.info(f"Loading checkpoint from {checkpoint_path}")
         checkpoint = torch.load(checkpoint_path, weights_only=False)
         if self.model is not None:
-            self.model.load_state_dict(checkpoint["model_state_dict"])
+            self._unwrap_model().load_state_dict(checkpoint["model_state_dict"])
         if self.optimizer is not None:
             self.optimizer.load_state_dict(checkpoint["optimizer_state_dit"])
         self.best_val_loss = checkpoint["best_validation_loss"]
@@ -242,6 +271,7 @@ class Trainer:
                 self.device
             )
         y_preds = []
+        tv_rollout_sum: torch.Tensor | None = None
         for i in range(rollout_steps):
             # NOTE: This is a quick fix so we can make datamodule behavior consistent.
             # Including local normalization schemes means there needs to be the option of normalizing each step
@@ -251,8 +281,27 @@ class Trainer:
 
             inputs, _ = formatter.process_input(moving_batch)
             inputs = [x.to(self.device) for x in inputs]
-            y_pred = model(*inputs)
-
+            raw_out = model(*inputs)
+            disps = None
+            if isinstance(raw_out, tuple):
+                y_pred = raw_out[0]
+                if len(raw_out) > 1:
+                    disps = raw_out[1]
+            else:
+                y_pred = raw_out
+            if (
+                train
+                and self.lambda_tv > 0.0
+                and disps is not None
+                and isinstance(disps, (list, tuple))
+                and len(disps) > 0
+            ):
+                step_tv = tv_loss_disps(disps)
+                tv_rollout_sum = (
+                    step_tv
+                    if tv_rollout_sum is None
+                    else tv_rollout_sum + step_tv
+                )
             y_pred = formatter.process_output_channel_last(y_pred)
             if not train:
                 moving_batch, y_pred = self.denormalize(moving_batch, y_pred)
@@ -272,7 +321,11 @@ class Trainer:
             y_preds.append(y_pred)
         y_pred_out = torch.cat(y_preds, dim=1)
         y_ref = y_ref.to(self.device)
-        return y_pred_out, y_ref
+        if train and self.lambda_tv > 0.0 and tv_rollout_sum is not None:
+            tv_aux = self.lambda_tv * (tv_rollout_sum / float(rollout_steps))
+        else:
+            tv_aux = y_pred_out.new_zeros(())
+        return y_pred_out, y_ref, tv_aux
 
     def temporal_split_losses(
         self, loss_values, temporal_loss_intervals, loss_name, dset_name, fname="full"
@@ -342,7 +395,7 @@ class Trainer:
         ):
             for i, batch in enumerate(tqdm.tqdm(dataloader)):
                 # Rollout for length of target
-                y_pred, y_ref = self.rollout_model(
+                y_pred, y_ref, _tv = self.rollout_model(
                     self.model, batch, self.formatter, train=False
                 )
                 assert (
@@ -372,21 +425,32 @@ class Trainer:
                 if not full and count >= self.short_validation_length:
                     break
 
-        # Last batch plots - too much work to combine from batches
-        for plot_fn in validation_plots:
-            plot_fn(y_pred, y_ref, self.dset_metadata, self.viz_folder, epoch)
-        if y_ref.shape[1] > 1:
-            # Only plot if we have more than one timestep, but then track loss over timesteps
-            plot_all_time_metrics(time_logs, self.dset_metadata, self.viz_folder, epoch)
-            if self.make_rollout_videos:
-                # Make_video expects T x H [x W x D] C data so select out the batch dim
-                make_video(
-                    y_pred[0], y_ref[0], self.dset_metadata, self.viz_folder, epoch
+        # Last batch plots - too much work to combine from batches (rank 0 only under DDP)
+        if self._is_primary_process():
+            for plot_fn in validation_plots:
+                plot_fn(y_pred, y_ref, self.dset_metadata, self.viz_folder, epoch)
+            if y_ref.shape[1] > 1:
+                plot_all_time_metrics(
+                    time_logs, self.dset_metadata, self.viz_folder, epoch
                 )
+                if self.make_rollout_videos:
+                    make_video(
+                        y_pred[0],
+                        y_ref[0],
+                        self.dset_metadata,
+                        self.viz_folder,
+                        epoch,
+                    )
 
         if self.is_distributed:
-            for k, v in loss_dict.items():
-                dist.all_reduce(loss_dict[k], op=dist.ReduceOp.AVG)
+            for k in list(loss_dict.keys()):
+                v = loss_dict[k]
+                if not isinstance(v, torch.Tensor):
+                    continue
+                t = v.detach().float().to(self.device)
+                dist.all_reduce(t, op=dist.ReduceOp.AVG)
+                loss_dict[k] = t
+
         validation_loss = loss_dict[
             f"{dset_name}/full_{self.loss_fn.__class__.__name__}_T=all"
         ].item()
@@ -407,12 +471,14 @@ class Trainer:
                 self.device.type, enabled=self.enable_amp, dtype=self.amp_type
             ):
                 batch_time = time.time() - batch_start
-                y_pred, y_ref = self.rollout_model(self.model, batch, self.formatter)
+                y_pred, y_ref, tv_aux = self.rollout_model(
+                    self.model, batch, self.formatter, train=True
+                )
                 forward_time = time.time() - batch_start - batch_time
                 assert (
                     y_ref.shape == y_pred.shape
                 ), f"Mismatching shapes between reference {y_ref.shape} and prediction {y_pred.shape}"
-                loss = self.loss_fn(y_pred, y_ref, self.dset_metadata).mean()
+                loss = self.loss_fn(y_pred, y_ref, self.dset_metadata).mean() + tv_aux
             self.grad_scaler.scale(loss).backward()
             self.grad_scaler.step(self.optimizer)
             self.grad_scaler.update()
@@ -442,9 +508,12 @@ class Trainer:
         val_loss = self.starting_val_loss
 
         for epoch in range(self.starting_epoch, self.max_epoch + 1):
-            # Distributed samplers need to be set for each epoch
             if self.is_distributed:
-                train_dataloader.sampler.set_epoch(epoch)
+                _set_dist_sampler_epoch(train_dataloader, epoch)
+                _set_dist_sampler_epoch(val_dataloder, epoch)
+                _set_dist_sampler_epoch(rollout_val_dataloader, epoch)
+                _set_dist_sampler_epoch(test_dataloader, epoch)
+                _set_dist_sampler_epoch(rollout_test_dataloader, epoch)
             # Run training and log training results
             logger.info(f"Epoch {epoch}/{self.max_epoch}: starting training")
             train_loss, train_logs = self.train_one_epoch(epoch, train_dataloader)
@@ -452,7 +521,7 @@ class Trainer:
                 f"Epoch {epoch}/{self.max_epoch}: avg training loss {train_loss}"
             )
             train_logs |= {"train": train_loss, "epoch": epoch}
-            wandb.log(train_logs, step=epoch)
+            self._wandb_log(train_logs, step=epoch)
             # Save the most recent iteration
             self.save_model(
                 epoch, val_loss, os.path.join(self.checkpoint_folder, "recent.pt")
@@ -477,7 +546,7 @@ class Trainer:
                     f"Epoch {epoch}/{self.max_epoch}: avg validation loss {val_loss}"
                 )
                 val_loss_dict |= {"valid": val_loss, "epoch": epoch}
-                wandb.log(val_loss_dict, step=epoch)
+                self._wandb_log(val_loss_dict, step=epoch)
                 if self.best_val_loss is None or val_loss < self.best_val_loss:
                     self.save_model(
                         epoch, val_loss, os.path.join(self.checkpoint_folder, "best.pt")
@@ -501,7 +570,7 @@ class Trainer:
                     "rollout_valid": rollout_val_loss,
                     "epoch": epoch,
                 }
-                wandb.log(rollout_val_loss_dict, step=epoch)
+                self._wandb_log(rollout_val_loss_dict, step=epoch)
 
         test_loss, test_logs = self.validation_loop(
             test_dataloader,
@@ -522,7 +591,7 @@ class Trainer:
             "rollout_test": rollout_test_loss,
             "epoch": epoch,
         }
-        wandb.log(test_logs, step=epoch)
+        self._wandb_log(test_logs, step=epoch)
 
     def validate(self):
         """Runs only validation passes - does not save checkpoints or perform training.
@@ -539,7 +608,7 @@ class Trainer:
         val_loss, val_loss_dict = self.validation_loop(val_dataloder, full=True)
         logger.info(f"Post-run: validation loss {val_loss}")
         val_loss_dict |= {"valid": val_loss, "epoch": self.max_epoch + 1}
-        wandb.log(val_loss_dict, step=epoch)
+        self._wandb_log(val_loss_dict, step=epoch)
         # Rollout val
         rollout_val_loss, rollout_val_loss_dict = self.validation_loop(
             rollout_val_dataloader, valid_or_test="rollout_valid", full=True
@@ -549,7 +618,7 @@ class Trainer:
             "rollout_valid": rollout_val_loss,
             "epoch": self.max_epoch + 1,
         }
-        wandb.log(rollout_val_loss_dict, step=epoch)
+        self._wandb_log(rollout_val_loss_dict, step=epoch)
         # Regular test
         test_loss, test_logs = self.validation_loop(
             test_dataloader, valid_or_test="test", full=True
@@ -567,4 +636,4 @@ class Trainer:
             "rollout_test": rollout_test_loss,
             "epoch": self.max_epoch + 1,
         }
-        wandb.log(test_logs, step=epoch)
+        self._wandb_log(test_logs, step=epoch)

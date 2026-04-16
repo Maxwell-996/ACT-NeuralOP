@@ -54,7 +54,7 @@ def retrive_model_path(model: torch.nn.Module) -> pathlib.Path:
 def main(cfg: DictConfig):
     logger.info(f"Instantiate datamodule {cfg.data._target_}")
     datamodule: WellDataModule = instantiate(cfg.data)
-    dset_metadata = datamodule.train_dataset.metadata
+    dset_metadata = datamodule.train_dataset_core.metadata
     n_input_fields = (
         cfg.data.n_steps_input * dset_metadata.n_fields
         + dset_metadata.n_constant_fields

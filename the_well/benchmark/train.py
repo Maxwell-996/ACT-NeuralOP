@@ -1,4 +1,5 @@
 import logging
+import os
 import os.path as osp
 
 import hydra
@@ -11,7 +12,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torchinfo import summary
 
 from the_well.benchmark.trainer import Trainer
-from the_well.benchmark.trainer.utils import set_master_config
+from the_well.benchmark.trainer.utils import get_distrib_config, set_master_config
 from the_well.benchmark.utils.experiment_utils import configure_experiment
 from the_well.data import WellDataModule
 
@@ -32,7 +33,7 @@ def train(
     checkpoint_folder: str,
     artifact_folder: str,
     viz_folder: str,
-    is_distributed: bool = False,
+    is_distributed: bool = True,
     world_size: int = 1,
     rank: int = 1,
     local_rank: int = 1,
@@ -43,7 +44,7 @@ def train(
     datamodule: WellDataModule = instantiate(
         cfg.data, world_size=world_size, rank=rank, data_workers=cfg.data_workers
     )
-    dset_metadata = datamodule.train_dataset.metadata
+    dset_metadata = datamodule.train_dataset_core.metadata
     # TODO - currently just doing channel/time stacking for uniformity, but should
     # give the option of not stacking
     n_input_fields = (
@@ -114,9 +115,11 @@ def train(
     if validation_mode:
         trainer.validate()
     else:
-        # Save config to directory folder
-        with open(osp.join(experiment_folder, "extended_config.yaml"), "w") as f:
-            OmegaConf.save(cfg, f)
+        if (not is_distributed) or rank == 0:
+            with open(osp.join(experiment_folder, "extended_config.yaml"), "w") as f:
+                OmegaConf.save(cfg, f)
+        if is_distributed:
+            dist.barrier()
         trainer.train()
 
 
@@ -139,45 +142,51 @@ def main(cfg: DictConfig):
 
     logger.info(f"Run experiment {experiment_name}")
     logger.info(f"Configuration:\n{OmegaConf.to_yaml(cfg)}")
-    # Initiate wandb logging
+    is_distributed, world_size, rank, local_rank = get_distrib_config()
+    logger.info(
+        f"Distributed training: {is_distributed} "
+        f"(world_size={world_size}, rank={rank}, local_rank={local_rank})"
+    )
+
+    if is_distributed:
+        if not torch.cuda.is_available():
+            raise RuntimeError("DDP is configured but CUDA is not available.")
+        set_master_config()
+        os.environ.setdefault("RANK", str(rank))
+        os.environ.setdefault("WORLD_SIZE", str(world_size))
+        os.environ.setdefault("LOCAL_RANK", str(local_rank))
+        dist.init_process_group(backend="nccl", init_method="env://")
+
     wandb_logged_cfg = OmegaConf.to_container(cfg, resolve=True)
     wandb_logged_cfg["experiment_folder"] = experiment_folder
-    wandb.init(
-        dir=experiment_folder,
-        project=cfg.wandb_project_name,
-        group=f"{cfg.data.well_dataset_name}",
-        config=wandb_logged_cfg,
-        name=experiment_name,
-        resume=True,
-    )
-
-    # Retrieve multiple processes context to setup DDP
-    is_distributed, world_size, rank, local_rank = (
-        False,
-        1,
-        0,
-        0,
-    )  # get_distrib_config()
-    # is_distributed = is_distributed and world_size > 1
-
-    logger.info(f"Distributed training: {is_distributed}")
-    if is_distributed:
-        set_master_config()
-        dist.init_process_group(
-            backend="nccl", init_method="env://", world_size=world_size, rank=rank
+    if rank == 0:
+        wandb.init(
+            dir=experiment_folder,
+            project=cfg.wandb_project_name,
+            group=f"{cfg.data.well_dataset_name}",
+            config=wandb_logged_cfg,
+            name=experiment_name,
+            resume=True,
         )
-    train(
-        cfg,
-        experiment_folder,
-        checkpoint_folder,
-        artifact_folder,
-        viz_folder,
-        is_distributed,
-        world_size,
-        rank,
-        local_rank,
-    )
-    wandb.finish()
+    else:
+        wandb.init(mode="disabled")
+
+    try:
+        train(
+            cfg,
+            experiment_folder,
+            checkpoint_folder,
+            artifact_folder,
+            viz_folder,
+            is_distributed,
+            world_size,
+            rank,
+            local_rank,
+        )
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        wandb.finish()
 
 
 if __name__ == "__main__":

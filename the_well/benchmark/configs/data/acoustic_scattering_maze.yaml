@@ -1,5 +1,5 @@
 _target_: the_well.data.WellDataModule
-batch_size: 64
+batch_size: 8
 well_base_path: /data/maxwell
 well_dataset_name: acoustic_scattering_maze
 use_normalization: True

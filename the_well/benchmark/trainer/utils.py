@@ -53,27 +53,57 @@ def get_master_port() -> str:
 
 
 def get_distrib_config() -> Tuple[bool, int, int, int]:
+    """Detect multi-process training (``torchrun`` / torch elastic or SLURM).
+
+    Returns:
+        ``(is_distributed, world_size, rank, local_rank)``.
+        ``is_distributed`` is True only when ``world_size > 1``.
+    """
+    # torchrun / torch.distributed.launch set these on every worker
+    if "WORLD_SIZE" in os.environ and "RANK" in os.environ:
+        world_size = int(os.environ["WORLD_SIZE"])
+        rank = int(os.environ["RANK"])
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+        if world_size <= 1:
+            logger.debug("WORLD_SIZE<=1; single-process training.")
+            return False, 1, 0, 0
+        logger.debug(
+            f"Torch distributed env detected, rank {rank} (local {local_rank})/{world_size}"
+        )
+        return True, world_size, rank, local_rank
+
     distrib_env_variables = ["SLURM_PROCID", "SLURM_LOCALID", "SLURM_STEP_NUM_TASKS"]
     if not (set(distrib_env_variables) <= set(os.environ)):
-        is_distributed = False
-        rank = 1
-        local_rank = 1
-        world_size = 1
-        logger.debug("Slurm configuration not detected in the environment")
-    else:
-        is_distributed = True
-        rank = int(os.environ["SLURM_PROCID"])
-        local_rank = int(os.environ["SLURM_LOCALID"])
-        world_size = int(os.environ["SLURM_STEP_NUM_TASKS"])
-        logger.debug(
-            f"Slurm configuration detected, rank {rank}({local_rank})/{world_size}"
-        )
-    return is_distributed, world_size, rank, local_rank
+        logger.debug("No torch or Slurm distributed configuration in the environment")
+        return False, 1, 0, 0
+
+    world_size = int(os.environ["SLURM_STEP_NUM_TASKS"])
+    rank = int(os.environ["SLURM_PROCID"])
+    local_rank = int(os.environ["SLURM_LOCALID"])
+    if world_size <= 1:
+        logger.debug("Slurm single task; single-process training.")
+        return False, 1, 0, 0
+    logger.debug(
+        f"Slurm configuration detected, rank {rank} (local {local_rank})/{world_size}"
+    )
+    return True, world_size, rank, local_rank
 
 
-def set_master_config():
-    master_address = get_master_address()
-    master_port = get_master_port()
-    logger.debug(f"Set master address to {master_address} and port to {master_port}")
-    os.environ["MASTER_ADDR"] = master_address
-    os.environ["MASTER_PORT"] = master_port
+def set_master_config() -> None:
+    """Set ``MASTER_ADDR`` / ``MASTER_PORT`` when missing (SLURM or local multi-GPU)."""
+    if os.environ.get("MASTER_ADDR") and os.environ.get("MASTER_PORT"):
+        logger.debug("MASTER_ADDR / MASTER_PORT already set; leaving unchanged.")
+        return
+    if "SLURM_STEP_NODELIST" in os.environ:
+        master_address = get_master_address()
+        master_port = get_master_port()
+        logger.debug(f"Set master address to {master_address} and port to {master_port}")
+        os.environ["MASTER_ADDR"] = master_address
+        os.environ["MASTER_PORT"] = master_port
+        return
+    # e.g. multi-GPU on one machine without torchrun pre-export
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ.setdefault("MASTER_PORT", "29500")
+    logger.debug(
+        f"Default master {os.environ['MASTER_ADDR']}:{os.environ['MASTER_PORT']}"
+    )

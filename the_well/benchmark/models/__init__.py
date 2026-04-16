@@ -6,7 +6,8 @@ from .refno import ReFNO
 from .tfno import TFNO
 from .unet_classic import UNetClassic
 from .unet_convnext import UNetConvNext
-from .deformer import Deformer_FNO
+from .deformer import DeformerFNO
+from .deformer3d import DeformerFNO3D
 
 __all__ = [
     "FNO",
@@ -17,5 +18,6 @@ __all__ = [
     "ReFNO",
     "AViT",
     "AFNO",
-    "Deformer_FNO",
+    "DeformerFNO",
+    "DeformerFNO3D",
 ]
