@@ -10,7 +10,7 @@ trainer:
   checkpoint_frequency: 10
   loss_fn:
     _target_: the_well.benchmark.metrics.MSE
-  lambda_tv: 0.01
+  lambda_tv: 0
   checkpoint_path: experiments/active_matter-deformer_fno-DeformerFNO-0.01/20/checkpoints/recent.pt
   formatter: channels_first_default
 optimizer:

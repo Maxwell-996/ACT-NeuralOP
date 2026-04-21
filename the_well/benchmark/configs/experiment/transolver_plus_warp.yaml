@@ -1,0 +1,20 @@
+# @package _global_
+# Transolver + deformable warp per block; enable displacement TV like deformer_fno.
+defaults:
+  - /data: active_matter
+  - /model: transolver_plus
+  - /lr_scheduler: step_lr
+
+model:
+  use_warp: true
+
+data:
+  train_sample_fraction: 0.2
+
+trainer:
+  loss_fn:
+    _target_: the_well.benchmark.metrics.MSE
+  lambda_tv: 0
+  formatter: channels_first_default
+
+name: transolver_plus_warp

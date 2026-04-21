@@ -1,0 +1,16 @@
+_target_: the_well.benchmark.models.TransolverPlus
+n_layers: 4
+n_hidden: 64
+dropout: 0.0
+n_head: 8
+act: gelu
+mlp_ratio: 4.0
+slice_num: 32
+ref: 8
+unified_pos: false
+gradient_checkpointing: false
+use_warp: false
+num_warp_heads: 4
+warp_disp_net_branched: true
+warp_max_disp: null
+warp_hidden_dim: 64

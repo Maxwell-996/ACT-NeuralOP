@@ -1,8 +1,9 @@
 # @package _global_
+# ConvNeXt U-Net (channels-first); swap /data for another Well dataset as needed.
 defaults:
   - /data: active_matter
   - /model: unet_convnext
-  - /lr_scheduler: cosine_with_warmup
+  - /lr_scheduler: step_lr
 
 trainer:
   loss_fn:

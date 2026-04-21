@@ -326,6 +326,7 @@ class Deformer_Fno_Backbone(nn.Module):
     def forward(self, x):
         x = self.lifting(x)
         disps = []
+        # 在最前面加一个deformer
         for block, deformer in zip(self.blocks, self.deformers):
             is_last = deformer is self.deformers[-1]
             if self.checkpoint_fno:

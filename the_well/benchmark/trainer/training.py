@@ -26,6 +26,11 @@ from the_well.data.data_formatter import (
 from the_well.data.datamodule import AbstractDataModule
 from the_well.data.datasets import DeltaWellDataset
 from the_well.data.utils import flatten_field_names
+from the_well.benchmark.utils.training_time_estimate import (
+    format_duration,
+    linear_eta_seconds,
+    training_run_step_summary_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +70,7 @@ class Trainer:
         make_rollout_videos: bool,
         num_time_intervals: int,
         *,
+        temporal_loss_intervals: list[int] | tuple[int, ...] | None = None,
         lambda_tv: float = 0.0,
         lr_scheduler: Optional[torch.optim.lr_scheduler._LRScheduler] = None,
         device=torch.device("cuda"),
@@ -107,7 +113,12 @@ class Trainer:
             make_rollout_videos:
                 A boolean flag to trigger the creation of videos during long rollout validation
             num_time_intervals:
-                The number of time intervals to split the loss over
+                The number of time intervals to split the loss over (used only when
+                ``temporal_loss_intervals`` is ``None``).
+            temporal_loss_intervals:
+                If set, flat sequence ``[s0, e0, s1, e1, ...]`` defining half-open rollout
+                slices ``[s_k, e_k)`` for logged metrics (Python slicing). When ``None``,
+                intervals are chosen with log-spaced boundaries from ``num_time_intervals``.
             lambda_tv:
                 Weight for displacement smoothness (see ``the_well.benchmark.metrics.disp_tv``).
                 Only applied during training when the model returns ``(prediction, disps)``.
@@ -145,6 +156,16 @@ class Trainer:
         self.short_validation_length = short_validation_length
         self.make_rollout_videos = make_rollout_videos
         self.num_time_intervals = num_time_intervals
+        if temporal_loss_intervals is not None:
+            tli = tuple(int(x) for x in temporal_loss_intervals)
+            if len(tli) % 2 != 0:
+                raise ValueError(
+                    "temporal_loss_intervals must have even length [s0, e0, s1, e1, ...]; "
+                    f"got {len(tli)} values"
+                )
+            self.temporal_loss_intervals: tuple[int, ...] | None = tli
+        else:
+            self.temporal_loss_intervals = None
         self.enable_amp = enable_amp
         self.amp_type = torch.bfloat16 if amp_type == "bfloat16" else torch.float16
         self.grad_scaler = torch.GradScaler(
@@ -291,7 +312,7 @@ class Trainer:
                 y_pred = raw_out
             if (
                 train
-                and self.lambda_tv > 0.0
+                and self.lambda_tv > 1e-5
                 and disps is not None
                 and isinstance(disps, (list, tuple))
                 and len(disps) > 0
@@ -345,10 +366,54 @@ class Trainer:
             new_losses[f"{dset_name}/{fname}_{loss_name}_T={time_str}"] = loss_subset
         return new_losses
 
+    def _temporal_loss_pairs_clipped(self, time_steps: int) -> list[tuple[int, int]]:
+        """Build ``(start, end)`` pairs from ``temporal_loss_intervals``, clipped to ``[0, time_steps]``."""
+        raw = self.temporal_loss_intervals
+        assert raw is not None
+        pairs: list[tuple[int, int]] = []
+        for i in range(0, len(raw), 2):
+            s, e = int(raw[i]), int(raw[i + 1])
+            s = max(0, min(s, time_steps))
+            e = max(s, min(e, time_steps))
+            if s < e:
+                pairs.append((s, e))
+        return pairs
+
+    def temporal_split_losses_explicit_pairs(
+        self,
+        loss_1d: torch.Tensor,
+        pairs: list[tuple[int, int]],
+        loss_name: str,
+        dset_name: str,
+        fname: str,
+    ) -> dict[str, torch.Tensor]:
+        """Per-interval metrics for explicit half-open segments (plus ``T=all``)."""
+        new_losses: dict[str, torch.Tensor] = {}
+        new_losses[f"{dset_name}/{fname}_{loss_name}_T=all"] = loss_1d.mean()
+        for s, e in pairs:
+            new_losses[f"{dset_name}/{fname}_{loss_name}_T={s}:{e}"] = loss_1d[s:e].mean()
+        return new_losses
+
     def split_up_losses(self, loss_values, loss_name, dset_name, field_names):
         new_losses = {}
         time_logs = {}
         time_steps = loss_values.shape[0]  # we already average over batch
+
+        if self.temporal_loss_intervals is not None:
+            pairs = self._temporal_loss_pairs_clipped(time_steps)
+            for i, fname in enumerate(field_names):
+                time_logs[f"{dset_name}/{fname}_{loss_name}_rollout"] = loss_values[
+                    :, i
+                ].cpu()
+                new_losses |= self.temporal_split_losses_explicit_pairs(
+                    loss_values[:, i], pairs, loss_name, dset_name, fname
+                )
+            new_losses |= self.temporal_split_losses_explicit_pairs(
+                loss_values.mean(1), pairs, loss_name, dset_name, "full"
+            )
+            time_logs[f"{dset_name}/full_{loss_name}_rollout"] = loss_values.mean(1).cpu()
+            return new_losses, time_logs
+
         num_time_intervals = min(time_steps, self.num_time_intervals)
         temporal_loss_intervals = np.linspace(0, np.log(time_steps), num_time_intervals)
         temporal_loss_intervals = [0] + [
@@ -488,7 +553,7 @@ class Trainer:
             backward_time = time.time() - batch_start - forward_time - batch_time
             total_time = time.time() - batch_start
             logger.info(
-                f"Epoch {epoch}, Batch {i + 1}/{len(dataloader)}: loss {loss.item()}, total_time {total_time}, batch time {batch_time}, forward time {forward_time}, backward time {backward_time}"
+                f"Epoch {epoch}, Batch {i + 1}/{len(dataloader)}: loss {loss.item()}, tv_aux {tv_aux.item()}, total_time {total_time}, batch time {batch_time}, forward time {forward_time}, backward time {backward_time}"
             )
             batch_start = time.time()
         train_logs["time_per_train_iter"] = (time.time() - start_time) / len(dataloader)
@@ -507,6 +572,23 @@ class Trainer:
         rollout_test_dataloader = self.datamodule.rollout_test_dataloader()
         val_loss = self.starting_val_loss
 
+        if self._is_primary_process():
+            logger.info(
+                training_run_step_summary_message(
+                    start_epoch=self.starting_epoch,
+                    max_epoch=self.max_epoch,
+                    train_batches_per_epoch=len(train_dataloader),
+                    val_frequency=self.val_frequency,
+                    rollout_val_frequency=self.rollout_val_frequency,
+                    val_len=len(val_dataloder),
+                    rollout_val_len=len(rollout_val_dataloader),
+                    test_len=len(test_dataloader),
+                    rollout_test_len=len(rollout_test_dataloader),
+                    short_validation_length=self.short_validation_length,
+                )
+            )
+
+        t_run_start = time.time()
         for epoch in range(self.starting_epoch, self.max_epoch + 1):
             if self.is_distributed:
                 _set_dist_sampler_epoch(train_dataloader, epoch)
@@ -571,6 +653,26 @@ class Trainer:
                     "epoch": epoch,
                 }
                 self._wandb_log(rollout_val_loss_dict, step=epoch)
+
+            if self._is_primary_process():
+                elapsed = time.time() - t_run_start
+                epochs_done = epoch - self.starting_epoch + 1
+                epochs_remaining_after_current = self.max_epoch - epoch
+                eta_sec = linear_eta_seconds(
+                    elapsed_seconds=elapsed,
+                    epochs_completed=epochs_done,
+                    epochs_remaining_after_current=epochs_remaining_after_current,
+                )
+                if eta_sec is not None:
+                    mean_ep = elapsed / float(epochs_done)
+                    logger.info(
+                        "Training ETA: ~%s wall remaining (mean ~%s/epoch over %d epoch(s); "
+                        "elapsed %s)",
+                        format_duration(eta_sec),
+                        format_duration(mean_ep),
+                        epochs_done,
+                        format_duration(elapsed),
+                    )
 
         test_loss, test_logs = self.validation_loop(
             test_dataloader,

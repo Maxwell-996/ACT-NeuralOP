@@ -10,7 +10,7 @@ data:
 trainer:
   loss_fn:
     _target_: the_well.benchmark.metrics.MSE
-  lambda_tv: 0.01
+  lambda_tv: 0
   formatter: channels_first_default
 
 name: deformer_fno

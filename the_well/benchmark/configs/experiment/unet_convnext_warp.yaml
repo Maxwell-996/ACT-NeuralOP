@@ -1,0 +1,14 @@
+# @package _global_
+# ConvNeXt U-Net with multi-head warp; displacement TV optional (match deformer_fno).
+defaults:
+  - /data: active_matter
+  - /model: unet_convnext_warp
+  - /lr_scheduler: step_lr
+
+trainer:
+  loss_fn:
+    _target_: the_well.benchmark.metrics.MSE
+  lambda_tv: 0
+  formatter: channels_first_default
+
+name: unet_convnext_warp
