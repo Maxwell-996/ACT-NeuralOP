@@ -1,16 +1,21 @@
 trainer:
   _target_: the_well.benchmark.trainer.Trainer
-  epochs: 100
-  val_frequency: 1
-  rollout_val_frequency: 2
+  epochs: 40
+  val_frequency: 2
+  rollout_val_frequency: 4
   short_validation_length: 20
-  max_rollout_steps: 20
-  num_time_intervals: 5
+  max_rollout_steps: 30
+  num_time_intervals: 4
+  temporal_loss_intervals:
+  - 6
+  - 13
+  - 13
+  - 31
   make_rollout_videos: false
   checkpoint_frequency: 10
+  max_grad_norm: 1.0
   loss_fn:
     _target_: the_well.benchmark.metrics.MSE
-  lambda_tv: 0.01
   checkpoint_path: ''
   formatter: channels_first_default
 optimizer:
@@ -19,7 +24,7 @@ optimizer:
   weight_decay: 0.0001
 data:
   _target_: the_well.data.WellDataModule
-  batch_size: 16
+  batch_size: 8
   well_base_path: /data/maxwell
   well_dataset_name: shear_flow
   use_normalization: true
@@ -36,8 +41,8 @@ data:
     _target_: the_well.data.datasets.WellDataset
 model:
   _target_: the_well.benchmark.models.TransolverPlus
-  n_layers: 5
-  n_hidden: 256
+  n_layers: 4
+  n_hidden: 64
   dropout: 0.0
   n_head: 8
   act: gelu
@@ -51,6 +56,7 @@ model:
   warp_disp_net_branched: true
   warp_max_disp: null
   warp_hidden_dim: 64
+  projection_channels: 128
 lr_scheduler:
   _target_: the_well.benchmark.optim.schedulers.BenchmarkStepLR
   step_size: 10
@@ -63,4 +69,5 @@ checkpoint_override: ''
 config_override: ''
 validation_mode: false
 data_workers: 14
+ddp_find_unused_parameters: true
 wandb_project_name: the_well_extended_again

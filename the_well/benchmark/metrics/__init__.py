@@ -1,5 +1,6 @@
 from .plottable_data import (
     field_histograms,
+    field_spatial_snapshots,
     make_video,
     plot_all_time_metrics,
     plot_power_spectrum_by_field,
@@ -38,6 +39,10 @@ validation_metric_suite = [
     # binned_spectral_mse(),
     # PearsonR(),
 ]
-validation_plots = [plot_power_spectrum_by_field, field_histograms]
+validation_plots = [
+    plot_power_spectrum_by_field,
+    field_histograms,
+    field_spatial_snapshots,
+]
 time_plots = [plot_all_time_metrics]
 time_space_plots = [make_video]

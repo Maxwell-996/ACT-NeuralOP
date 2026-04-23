@@ -1,5 +1,7 @@
 from functools import partial
 
+from the_well.benchmark.models.deformer import CONCAT_IDENTITY_COORDS_FOR_DISP
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -7,6 +9,13 @@ from torch.utils.checkpoint import checkpoint
 
 from the_well.benchmark.models.common import BaseModel
 from the_well.benchmark.models.warp_bounds import max_displacement_normalized_one_cell
+
+
+class _PassThroughWarp3d(nn.Module):
+    """No 3D deformable warp; ``forward`` returns ``(x, None)`` like :class:`MultiHeadWarpBlock3d`."""
+
+    def forward(self, x: torch.Tensor):
+        return x, None
 
 
 class MultiHeadWarpBlock3d(nn.Module):
@@ -19,6 +28,7 @@ class MultiHeadWarpBlock3d(nn.Module):
         max_disp=0.5,
         use_norm=True,
         disp_net_branched: bool = True,
+        skip_output_norm: bool = False,
     ):
         super().__init__()
         self.num_heads = num_heads
@@ -27,14 +37,17 @@ class MultiHeadWarpBlock3d(nn.Module):
         self.out_channels = out_channels
         self.use_norm = use_norm
         self.disp_net_branched = disp_net_branched
+        self.skip_output_norm = skip_output_norm
 
+        extra_disp_c = 3 if CONCAT_IDENTITY_COORDS_FOR_DISP else 0
+        disp_in = in_channels + extra_disp_c
         if disp_net_branched:
             h = max(hidden_dim // 3, 8)
             self.disp_net = nn.ModuleDict(
                 {
-                    "branch_1x1": nn.Conv3d(in_channels, h, 1),
-                    "branch_3x3": nn.Conv3d(in_channels, h, 3, padding=1),
-                    "branch_3x3_d2": nn.Conv3d(in_channels, h, 3, padding=2, dilation=2),
+                    "branch_1x1": nn.Conv3d(disp_in, h, 1),
+                    "branch_3x3": nn.Conv3d(disp_in, h, 3, padding=1),
+                    "branch_3x3_d2": nn.Conv3d(disp_in, h, 3, padding=2, dilation=2),
                 }
             )
             fuse_in = h * 3
@@ -43,7 +56,7 @@ class MultiHeadWarpBlock3d(nn.Module):
             self.disp_net = nn.ModuleDict(
                 {
                     "branch_3x3": nn.Sequential(
-                        nn.Conv3d(in_channels, h, 3, padding=1),
+                        nn.Conv3d(disp_in, h, 3, padding=1),
                         nn.GroupNorm(1, h),
                         nn.GELU(),
                         nn.Conv3d(h, h, 3, padding=1),
@@ -55,7 +68,7 @@ class MultiHeadWarpBlock3d(nn.Module):
             fuse_in = h
         self.disp_fuse = nn.Sequential(
             nn.GELU(),
-            nn.Conv3d(fuse_in, 3 * num_heads, 1),
+            nn.Conv3d(fuse_in, 3, 1),
         )
         nn.init.zeros_(self.disp_fuse[-1].weight)
         nn.init.zeros_(self.disp_fuse[-1].bias)
@@ -71,7 +84,7 @@ class MultiHeadWarpBlock3d(nn.Module):
 
     def create_grid(self, x: torch.Tensor) -> torch.Tensor:
         """Normalized sampling grid: last dim (x, y, z) -> (W, H, D) for grid_sample."""
-        B, _, D, H, W = x.shape
+        _, _, D, H, W = x.shape
         device = x.device
         cache_key = (D, H, W, device)
         tpl = self._identity_grid_template
@@ -84,11 +97,24 @@ class MultiHeadWarpBlock3d(nn.Module):
             ys = torch.linspace(-1, 1, H, device=device)
             xs = torch.linspace(-1, 1, W, device=device)
             grid_z, grid_y, grid_x = torch.meshgrid(zs, ys, xs, indexing="ij")
-            self._identity_grid_template = torch.stack(
-                [grid_x, grid_y, grid_z], dim=-1
-            ).unsqueeze(0)
+            # (1, 1, D, H, W, 3): broadcast with delta (B, nh, D, H, W, 3) — no expand/unsqueeze per forward.
+            self._identity_grid_template = (
+                torch.stack([grid_x, grid_y, grid_z], dim=-1).unsqueeze(0).unsqueeze(0)
+            )
             self._identity_grid_dhw = cache_key
-        return self._identity_grid_template.expand(B, -1, -1, -1, -1)
+        return self._identity_grid_template
+
+    def cached_identity_grid_dhw3(self, x: torch.Tensor) -> torch.Tensor:
+        """Return ``(1, 1, D, H, W, 3)`` normalized (x, y, z), updating the cache if needed."""
+        return self.create_grid(x)
+
+    def identity_coord_channels_for_disp(self, x: torch.Tensor, n_pack: int) -> torch.Tensor:
+        """``(n_pack, 3, D, H, W)`` xyz from :attr:`_identity_grid_template` (via :meth:`cached_identity_grid_dhw3`)."""
+        self.cached_identity_grid_dhw3(x)
+        tpl = self._identity_grid_template
+        assert tpl is not None
+        xyz = tpl[0, 0].permute(3, 0, 1, 2).contiguous()
+        return xyz.unsqueeze(0).expand(n_pack, -1, -1, -1, -1)
 
     def _disp_features(self, x: torch.Tensor) -> torch.Tensor:
         if self.disp_net_branched:
@@ -105,15 +131,21 @@ class MultiHeadWarpBlock3d(nn.Module):
     def _predict_displacement(self, x: torch.Tensor) -> torch.Tensor:
         """Per-head offsets in (x,y,z), shape (B, num_heads, 3, D, H, W)."""
         B, _, D, H, W = x.shape
-        fused = self.disp_fuse(self._disp_features(x))
-        disp = fused.view(B, self.num_heads, 3, D, H, W)
+        disp = self.disp_fuse(self._disp_features(x))
         return torch.tanh(disp) * self.max_disp
 
     def _sampling_grid(self, x: torch.Tensor, disp: torch.Tensor) -> torch.Tensor:
-        """grid_sample layout: (B, num_heads, D, H, W, 3), last dim (x,y,z) -> (W,H,D)."""
-        # disp (B, nh, 3, D, H, W) -> (B, nh, D, H, W, 3); broadcast with cached identity grid
+        """grid_sample layout: (n_pack, D, H, W, 3), last dim (x, y, z) for ``F.grid_sample``.
+
+        Same toroidal rule as :meth:`the_well.benchmark.models.deformer.MultiHeadWarpBlock._sampling_grid`:
+        fold with ``remainder`` only where coordinates are strictly outside ``[-1, 1]``.
+        """
+        # disp (B, nh, 3, D, H, W) -> (B, nh, D, H, W, 3); broadcast with (1,1,D,H,W,3) identity grid
         delta = disp.movedim(2, -1)
-        return self.create_grid(x).unsqueeze(1) + delta
+        grid = self.create_grid(x) + delta
+        wrapped = torch.remainder(grid + 1.0, 2.0) - 1.0
+        outside = (grid > 1.0) | (grid < -1.0)
+        return torch.where(outside, wrapped, grid)
 
     def _grid_sample_heads(
         self,
@@ -147,21 +179,14 @@ class MultiHeadWarpBlock3d(nn.Module):
     def forward(self, x: torch.Tensor):
         B, C, D, H, W = x.shape
         nh = self.num_heads
-
-        # Overlap displacement tower and value projection on GPU (independent uses of x).
-        if x.is_cuda:
-            stream_d = torch.cuda.Stream(device=x.device)
-            stream_v = torch.cuda.Stream(device=x.device)
-            with torch.cuda.stream(stream_d):
-                disp = self._predict_displacement(x)
-            with torch.cuda.stream(stream_v):
-                value_heads = self.value_proj(x).view(B, nh, C, D, H, W)
-            main = torch.cuda.current_stream(device=x.device)
-            main.wait_stream(stream_d)
-            main.wait_stream(stream_v)
+        n_pack = B * nh
+        value_heads = self.value_proj(x).view(n_pack, C, D, H, W)
+        if CONCAT_IDENTITY_COORDS_FOR_DISP:
+            coords = self.identity_coord_channels_for_disp(x, n_pack)
+            disp_in = torch.cat([value_heads, coords], dim=1)
         else:
-            disp = self._predict_displacement(x)
-            value_heads = self.value_proj(x).view(B, nh, C, D, H, W)
+            disp_in = value_heads
+        disp = self._predict_displacement(disp_in).view(B, nh, 3, D, H, W)
 
         sample_grid = self._sampling_grid(x, disp)
         warped = self._grid_sample_heads(
@@ -169,7 +194,13 @@ class MultiHeadWarpBlock3d(nn.Module):
         )
         out = self.out_proj(warped)
         residual = self.residual_proj(x) if self.residual_proj is not None else x
-        out = self.norm(residual + out) if self.use_norm else residual + out
+        merged = residual + out
+        if self.use_norm and not self.skip_output_norm:
+            out = self.norm(merged)
+        else:
+            out = merged
+        if self.training:
+            return out, None
         return out, disp
 
 
@@ -390,9 +421,11 @@ class DeformerFnoBackbone3d(nn.Module):
         checkpoint_fno: bool = False,
         spatial_resolution: tuple[int, int, int] | None = None,
         max_disp: float | None = None,
+        use_warp: bool = True,
     ):
         super().__init__()
         self.checkpoint_fno = checkpoint_fno
+        self.use_warp = bool(use_warp)
         if max_disp is not None:
             warp_max_disp = float(max_disp)
         elif spatial_resolution is not None:
@@ -406,7 +439,7 @@ class DeformerFnoBackbone3d(nn.Module):
         )
         self.blocks = nn.ModuleList()
         self.deformers = nn.ModuleList()
-        for _ in range(n_blocks):
+        for i in range(n_blocks):
             self.blocks.append(
                 FNOBlock3d(
                     hidden_channels,
@@ -422,16 +455,20 @@ class DeformerFnoBackbone3d(nn.Module):
                     mlp_skip,
                 )
             )
-            self.deformers.append(
-                MultiHeadWarpBlock3d(
-                    hidden_channels,
-                    hidden_channels,
-                    num_heads,
-                    use_norm=True,
-                    disp_net_branched=disp_net_branched,
-                    max_disp=warp_max_disp,
+            if self.use_warp:
+                self.deformers.append(
+                    MultiHeadWarpBlock3d(
+                        hidden_channels,
+                        hidden_channels,
+                        num_heads,
+                        use_norm=True,
+                        disp_net_branched=disp_net_branched,
+                        max_disp=warp_max_disp,
+                        skip_output_norm=(i == n_blocks - 1),
+                    )
                 )
-            )
+            else:
+                self.deformers.append(_PassThroughWarp3d())
         self.projection = nn.Sequential(
             nn.Conv3d(hidden_channels, projection_channels, 1),
             nn.GELU(),
@@ -452,13 +489,17 @@ class DeformerFnoBackbone3d(nn.Module):
             else:
                 x = block(x, is_last_layer=is_last)
             x, disp = deformer(x)
-            disps.append(disp)
+            if disp is not None:
+                disps.append(disp)
         x = self.projection(x)
         return x, disps
 
 
 class DeformerFNO3D(BaseModel):
-    """FNO + multi-head deformable warping for volumetric (D, H, W) fields."""
+    """FNO + optional multi-head deformable warping for volumetric (D, H, W) fields.
+
+    Set ``use_warp=False`` for a pure FNO stack (see :class:`DeformerFnoBackbone3d`).
+    """
 
     def __init__(
         self,
@@ -473,6 +514,7 @@ class DeformerFNO3D(BaseModel):
         gradient_checkpointing: bool = False,
         disp_net_branched: bool = True,
         max_disp: float | None = None,
+        use_warp: bool = True,
     ):
         super().__init__(n_spatial_dims, spatial_resolution)
         if n_spatial_dims != 3:
@@ -495,8 +537,9 @@ class DeformerFNO3D(BaseModel):
                 spatial_resolution[2],
             ),
             max_disp=max_disp,
+            use_warp=use_warp,
         )
 
     def forward(self, input: torch.Tensor):
-        """Returns ``(out, disps)`` so training can apply displacement TV regularization."""
+        """Returns ``(out, disps)``; ``disps`` is empty while training."""
         return self.model(input)

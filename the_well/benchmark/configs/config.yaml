@@ -18,4 +18,6 @@ data:
 model:
   gradient_checkpointing: True
 data_workers: 14
+# DDP: true if some parameters are unused on certain forwards (conditional blocks, rollout).
+ddp_find_unused_parameters: true
 wandb_project_name: "the_well_extended_again"

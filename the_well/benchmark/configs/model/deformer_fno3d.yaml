@@ -9,3 +9,5 @@ gradient_checkpointing: false
 disp_net_branched: true
 # ``null``: ~one normalized cell per axis; float = fixed cap (see ``warp_bounds.max_displacement_normalized_one_cell``).
 max_disp: 0.5
+# If false: FNOBlock3d stack only (no MultiHeadWarpBlock3d between blocks).
+use_warp: true

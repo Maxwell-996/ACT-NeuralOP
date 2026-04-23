@@ -1,10 +1,12 @@
 """
-U-Net (classic PDEBench-style) with a multi-head deformable warp after each conv block.
+Classic U-Net with multi-head deformable warp only:
 
-Warp blocks match :class:`the_well.benchmark.models.deformer.MultiHeadWarpBlock` (2D) and
-:class:`the_well.benchmark.models.deformer3d.MultiHeadWarpBlock3d` (3D). The forward pass
-returns ``(prediction, disps)`` like :class:`the_well.benchmark.models.deformer.DeformerFNO`
-so the trainer can apply displacement TV regularization when configured.
+* once on the raw input (before the first encoder double-conv), and
+* once after the last decoder double-conv,
+
+followed by a Deformer-style 1×1 projection head (``Conv → GELU → Conv``).
+
+Forward returns ``(prediction, disps)`` like :class:`the_well.benchmark.models.deformer.DeformerFNO`.
 """
 
 from collections import OrderedDict
@@ -36,6 +38,7 @@ def _make_warp_block(
     disp_net_branched: bool,
     max_disp: float | None,
     warp_hidden_dim: int,
+    skip_output_norm: bool = False,
 ) -> nn.Module:
     if max_disp is not None:
         warp_max = float(max_disp)
@@ -50,6 +53,7 @@ def _make_warp_block(
             max_disp=warp_max,
             use_norm=True,
             disp_net_branched=disp_net_branched,
+            skip_output_norm=skip_output_norm,
         )
     if n_spatial_dims == 3:
         return MultiHeadWarpBlock3d(
@@ -60,24 +64,11 @@ def _make_warp_block(
             max_disp=warp_max,
             use_norm=True,
             disp_net_branched=disp_net_branched,
+            skip_output_norm=skip_output_norm,
         )
     raise ValueError(
         f"UNetClassicWarp only supports n_spatial_dims in (2, 3); warp uses grid_sample. Got {n_spatial_dims}."
     )
-
-
-class _ConvWarpStage(nn.Module):
-    """One U-Net double-conv block followed by a warp block."""
-
-    def __init__(self, conv_block: nn.Module, warp_block: nn.Module):
-        super().__init__()
-        self.conv_block = conv_block
-        self.warp_block = warp_block
-
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        x = self.conv_block(x)
-        x, disp = self.warp_block(x)
-        return x, disp
 
 
 class UNetClassicWarp(BaseModel):
@@ -88,6 +79,7 @@ class UNetClassicWarp(BaseModel):
         n_spatial_dims: int,
         spatial_resolution: tuple[int, ...],
         init_features: int = 32,
+        projection_channels: int = 128,
         gradient_checkpointing: bool = False,
         num_heads: int = 4,
         disp_net_branched: bool = True,
@@ -101,50 +93,63 @@ class UNetClassicWarp(BaseModel):
             )
         self.gradient_checkpointing = gradient_checkpointing
         features = init_features
+        C = conv_modules[n_spatial_dims]
+        pc = projection_channels
 
-        def stage(in_ch: int, out_ch: int, name: str) -> _ConvWarpStage:
-            conv = self._conv_block(in_ch, out_ch, name=name)
-            warp = _make_warp_block(
-                n_spatial_dims,
-                out_ch,
-                spatial_resolution,
-                num_heads,
-                disp_net_branched,
-                max_disp,
-                warp_hidden_dim,
-            )
-            return _ConvWarpStage(conv, warp)
+        self.warp_pre = _make_warp_block(
+            n_spatial_dims,
+            dim_in,
+            spatial_resolution,
+            num_heads,
+            disp_net_branched,
+            max_disp,
+            warp_hidden_dim,
+            skip_output_norm=False,
+        )
 
-        self.encoder1 = stage(dim_in, features, "enc1")
+        self.encoder1 = self._conv_block(dim_in, features, "enc1")
         self.pool1 = pool_modules[n_spatial_dims](kernel_size=2, stride=2)
-        self.encoder2 = stage(features, features * 2, "enc2")
+        self.encoder2 = self._conv_block(features, features * 2, "enc2")
         self.pool2 = pool_modules[n_spatial_dims](kernel_size=2, stride=2)
-        self.encoder3 = stage(features * 2, features * 4, "enc3")
+        self.encoder3 = self._conv_block(features * 2, features * 4, "enc3")
         self.pool3 = pool_modules[n_spatial_dims](kernel_size=2, stride=2)
-        self.encoder4 = stage(features * 4, features * 8, "enc4")
+        self.encoder4 = self._conv_block(features * 4, features * 8, "enc4")
         self.pool4 = pool_modules[n_spatial_dims](kernel_size=2, stride=2)
 
-        self.bottleneck = stage(features * 8, features * 16, "bottleneck")
+        self.bottleneck = self._conv_block(features * 8, features * 16, "bottleneck")
 
         self.upconv4 = conv_transpose_modules[n_spatial_dims](
             features * 16, features * 8, kernel_size=2, stride=2
         )
-        self.decoder4 = stage((features * 8) * 2, features * 8, "dec4")
+        self.decoder4 = self._conv_block((features * 8) * 2, features * 8, "dec4")
         self.upconv3 = conv_transpose_modules[n_spatial_dims](
             features * 8, features * 4, kernel_size=2, stride=2
         )
-        self.decoder3 = stage((features * 4) * 2, features * 4, "dec3")
+        self.decoder3 = self._conv_block((features * 4) * 2, features * 4, "dec3")
         self.upconv2 = conv_transpose_modules[n_spatial_dims](
             features * 4, features * 2, kernel_size=2, stride=2
         )
-        self.decoder2 = stage((features * 2) * 2, features * 2, "dec2")
+        self.decoder2 = self._conv_block((features * 2) * 2, features * 2, "dec2")
         self.upconv1 = conv_transpose_modules[n_spatial_dims](
             features * 2, features, kernel_size=2, stride=2
         )
-        self.decoder1 = stage(features * 2, features, "dec1")
+        self.decoder1 = self._conv_block(features * 2, features, "dec1")
 
-        self.conv = conv_transpose_modules[n_spatial_dims](
-            in_channels=features, out_channels=dim_out, kernel_size=1
+        self.warp_post = _make_warp_block(
+            n_spatial_dims,
+            features,
+            spatial_resolution,
+            num_heads,
+            disp_net_branched,
+            max_disp,
+            warp_hidden_dim,
+            skip_output_norm=True,
+        )
+
+        self.out_projection = nn.Sequential(
+            C(features, pc, kernel_size=1),
+            nn.GELU(),
+            C(pc, dim_out, kernel_size=1),
         )
 
     def optional_checkpointing(self, layer, *inputs, **kwargs):
@@ -155,36 +160,35 @@ class UNetClassicWarp(BaseModel):
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
         disps: list[torch.Tensor] = []
 
-        enc1, d = self.optional_checkpointing(self.encoder1, x)
-        disps.append(d)
-        enc2, d = self.optional_checkpointing(self.encoder2, self.pool1(enc1))
-        disps.append(d)
-        enc3, d = self.optional_checkpointing(self.encoder3, self.pool2(enc2))
-        disps.append(d)
-        enc4, d = self.optional_checkpointing(self.encoder4, self.pool3(enc3))
-        disps.append(d)
+        x, d = self.optional_checkpointing(self.warp_pre, x)
+        if d is not None:
+            disps.append(d)
 
-        bottleneck, d = self.optional_checkpointing(self.bottleneck, self.pool4(enc4))
-        disps.append(d)
+        enc1 = self.optional_checkpointing(self.encoder1, x)
+        enc2 = self.optional_checkpointing(self.encoder2, self.pool1(enc1))
+        enc3 = self.optional_checkpointing(self.encoder3, self.pool2(enc2))
+        enc4 = self.optional_checkpointing(self.encoder4, self.pool3(enc3))
+
+        bottleneck = self.optional_checkpointing(self.bottleneck, self.pool4(enc4))
 
         dec4 = self.optional_checkpointing(self.upconv4, bottleneck)
         dec4 = torch.cat((dec4, enc4), dim=1)
-        dec4, d = self.optional_checkpointing(self.decoder4, dec4)
-        disps.append(d)
+        dec4 = self.optional_checkpointing(self.decoder4, dec4)
         dec3 = self.optional_checkpointing(self.upconv3, dec4)
         dec3 = torch.cat((dec3, enc3), dim=1)
-        dec3, d = self.optional_checkpointing(self.decoder3, dec3)
-        disps.append(d)
+        dec3 = self.optional_checkpointing(self.decoder3, dec3)
         dec2 = self.optional_checkpointing(self.upconv2, dec3)
         dec2 = torch.cat((dec2, enc2), dim=1)
-        dec2, d = self.optional_checkpointing(self.decoder2, dec2)
-        disps.append(d)
+        dec2 = self.optional_checkpointing(self.decoder2, dec2)
         dec1 = self.optional_checkpointing(self.upconv1, dec2)
         dec1 = torch.cat((dec1, enc1), dim=1)
-        dec1, d = self.optional_checkpointing(self.decoder1, dec1)
-        disps.append(d)
+        dec1 = self.optional_checkpointing(self.decoder1, dec1)
 
-        return self.conv(dec1), disps
+        dec1, d = self.optional_checkpointing(self.warp_post, dec1)
+        if d is not None:
+            disps.append(d)
+
+        return self.out_projection(dec1), disps
 
     def _conv_block(self, in_channels: int, features: int, name: str) -> nn.Sequential:
         return nn.Sequential(

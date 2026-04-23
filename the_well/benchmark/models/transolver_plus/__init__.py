@@ -200,6 +200,7 @@ def _make_warp_block_transolver(
     disp_net_branched: bool,
     max_disp: float | None,
     warp_hidden_dim: int,
+    skip_output_norm: bool = False,
 ) -> nn.Module | None:
     if n_spatial_dims not in (2, 3):
         return None
@@ -215,6 +216,7 @@ def _make_warp_block_transolver(
             max_disp=warp_max,
             use_norm=True,
             disp_net_branched=disp_net_branched,
+            skip_output_norm=skip_output_norm,
         )
     return MultiHeadWarpBlock3d(
         channels,
@@ -224,6 +226,7 @@ def _make_warp_block_transolver(
         max_disp=warp_max,
         use_norm=True,
         disp_net_branched=disp_net_branched,
+        skip_output_norm=skip_output_norm,
     )
 
 
@@ -239,9 +242,11 @@ class TransolverPlusBlock(nn.Module):
         out_dim: int = 1,
         slice_num: int = 32,
         gradient_checkpointing: bool = False,
+        head_on_grid: bool = False,
     ):
         super().__init__()
         self.last_layer = last_layer
+        self.head_on_grid = bool(head_on_grid)
         self.gradient_checkpointing = gradient_checkpointing
         dim_head = hidden_dim // num_heads
         self.ln_1 = nn.LayerNorm(hidden_dim)
@@ -261,9 +266,12 @@ class TransolverPlusBlock(nn.Module):
             res=False,
             act=act,
         )
-        if self.last_layer:
+        if self.last_layer and not self.head_on_grid:
             self.ln_3 = nn.LayerNorm(hidden_dim)
             self.mlp2 = nn.Linear(hidden_dim, out_dim)
+        elif self.last_layer:
+            self.ln_3 = None
+            self.mlp2 = None
 
     def _sub_forward_attn_mlp(self, fx: torch.Tensor) -> torch.Tensor:
         def _attn_branch(z: torch.Tensor) -> torch.Tensor:
@@ -282,7 +290,7 @@ class TransolverPlusBlock(nn.Module):
 
     def forward(self, fx: torch.Tensor) -> torch.Tensor:
         fx = self._sub_forward_attn_mlp(fx)
-        if self.last_layer:
+        if self.last_layer and self.mlp2 is not None:
             return self.mlp2(self.ln_3(fx))
         return fx
 
@@ -315,6 +323,8 @@ class TransolverPlusBlockWithWarp(TransolverPlusBlock):
         disp_net_branched: bool = True,
         max_disp: float | None = None,
         warp_hidden_dim: int = 64,
+        skip_output_norm: bool = False,
+        head_on_grid: bool = False,
     ):
         super().__init__(
             num_heads=num_heads,
@@ -326,6 +336,7 @@ class TransolverPlusBlockWithWarp(TransolverPlusBlock):
             out_dim=out_dim,
             slice_num=slice_num,
             gradient_checkpointing=gradient_checkpointing,
+            head_on_grid=head_on_grid,
         )
         self.spatial_shape = spatial_shape
         self.n_spatial_dims = n_spatial_dims
@@ -337,6 +348,7 @@ class TransolverPlusBlockWithWarp(TransolverPlusBlock):
             disp_net_branched,
             max_disp,
             warp_hidden_dim,
+            skip_output_norm=skip_output_norm,
         )
 
     def forward(self, fx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -346,7 +358,7 @@ class TransolverPlusBlockWithWarp(TransolverPlusBlock):
             grid = _tokens_to_channel_grid(fx, self.n_spatial_dims, self.spatial_shape)
             grid, disp = self.warp(grid)
             fx = _channel_grid_to_tokens(grid, self.n_spatial_dims, self.spatial_shape)
-        if self.last_layer:
+        if self.last_layer and self.mlp2 is not None:
             return self.mlp2(self.ln_3(fx)), disp
         return fx, disp
 
@@ -394,12 +406,15 @@ class TransolverPlus(BaseModel):
         ref: Reference grid side length when ``unified_pos`` is True (``ref**3`` extra features).
         unified_pos: If True, concatenate distance features to a ``ref``³ reference grid.
         gradient_checkpointing: Checkpoint attention+MLP inside each block when training.
-        use_warp: If True, use :class:`TransolverPlusBlockWithWarp` and return ``(out, disps)``
-            from :meth:`forward` for displacement TV (2D/3D only; 1D leaves ``disps`` empty).
+        use_warp: If True, use :class:`TransolverPlusBlockWithWarp` (2D/3D; 1D leaves warp off).
         num_warp_heads: Deformer-style warp heads (separate from attention ``n_head``).
         warp_disp_net_branched: Branching displacement tower (see :class:`MultiHeadWarpBlock`).
         warp_max_disp: If set, caps warp magnitude; else uses :func:`max_displacement_normalized_one_cell`.
         warp_hidden_dim: Hidden width inside the displacement tower.
+        projection_channels: When ``use_warp`` is True, middle width of the final
+            ``ConvNd(1x1) -> GELU -> ConvNd(1x1)`` head on the channel-first grid
+            (same pattern as :class:`Deformer_Fno_Backbone` projection). Ignored when
+            ``use_warp`` is False.
     """
 
     def __init__(
@@ -431,6 +446,7 @@ class TransolverPlus(BaseModel):
         warp_disp_net_branched: bool = True,
         warp_max_disp: float | None = None,
         warp_hidden_dim: int = 64,
+        projection_channels: int = 128,
     ):
         spatial_resolution = tuple(int(s) for s in spatial_resolution)
         super().__init__(n_spatial_dims, spatial_resolution)
@@ -444,6 +460,7 @@ class TransolverPlus(BaseModel):
         self.unified_pos_bounds = unified_pos_bounds
         self.gradient_checkpointing = gradient_checkpointing
         self.use_warp = use_warp
+        self.projection_channels = int(projection_channels)
 
         if self.unified_pos:
             pre_in = dim_in + ref * ref * ref
@@ -454,6 +471,7 @@ class TransolverPlus(BaseModel):
             pre_in, n_hidden * 2, n_hidden, n_layers=0, res=False, act=act
         )
         blocks: list[nn.Module] = []
+        head_on_grid = bool(use_warp)
         for i in range(n_layers):
             last = i == n_layers - 1
             if use_warp:
@@ -474,6 +492,8 @@ class TransolverPlus(BaseModel):
                         disp_net_branched=warp_disp_net_branched,
                         max_disp=warp_max_disp,
                         warp_hidden_dim=warp_hidden_dim,
+                        skip_output_norm=last,
+                        head_on_grid=head_on_grid and last,
                     )
                 )
             else:
@@ -488,9 +508,32 @@ class TransolverPlus(BaseModel):
                         slice_num=slice_num,
                         last_layer=last,
                         gradient_checkpointing=gradient_checkpointing,
+                        head_on_grid=False,
                     )
                 )
         self.blocks = nn.ModuleList(blocks)
+        if use_warp:
+            pc = self.projection_channels
+            if n_spatial_dims == 1:
+                self.projection = nn.Sequential(
+                    nn.Conv1d(n_hidden, pc, 1),
+                    nn.GELU(),
+                    nn.Conv1d(pc, dim_out, 1),
+                )
+            elif n_spatial_dims == 2:
+                self.projection = nn.Sequential(
+                    nn.Conv2d(n_hidden, pc, 1),
+                    nn.GELU(),
+                    nn.Conv2d(pc, dim_out, 1),
+                )
+            else:
+                self.projection = nn.Sequential(
+                    nn.Conv3d(n_hidden, pc, 1),
+                    nn.GELU(),
+                    nn.Conv3d(pc, dim_out, 1),
+                )
+        else:
+            self.projection = None
         self.placeholder = nn.Parameter((1.0 / n_hidden) * torch.randn(n_hidden))
         self.apply(self._init_weights)
 
@@ -505,6 +548,10 @@ class TransolverPlus(BaseModel):
                 nn.init.constant_(m.bias, 0)
             if getattr(m, "weight", None) is not None:
                 nn.init.constant_(m.weight, 1.0)
+        elif isinstance(m, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+            trunc_normal_(m.weight, std=0.02)
+            if m.bias is not None:
+                nn.init.constant_(m.bias, 0)
 
     def _tokens_from_grid(self, x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]]:
         """``x`` (B, C, *spatial) -> (B, N, C), spatial_shape."""
@@ -536,6 +583,7 @@ class TransolverPlus(BaseModel):
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        collect_disps = not self.training
         x_seq, spatial_tuple = self._tokens_from_grid(x)
         b, n, _ = x_seq.shape
         if self.unified_pos:
@@ -560,19 +608,23 @@ class TransolverPlus(BaseModel):
         for block in self.blocks:
             if self.use_warp:
                 fx, disp = block(fx)
-                if disp is not None:
+                if collect_disps and disp is not None:
                     all_disps.append(disp)
             else:
                 fx = block(fx)
 
         if self.n_spatial_dims == 1:
-            out = rearrange(fx, "b (l) c -> b c l", l=spatial_tuple[0])
+            grid = rearrange(fx, "b (l) c -> b c l", l=spatial_tuple[0])
         elif self.n_spatial_dims == 2:
             h, w = spatial_tuple
-            out = rearrange(fx, "b (h w) c -> b c h w", h=h, w=w)
+            grid = rearrange(fx, "b (h w) c -> b c h w", h=h, w=w)
         else:
             d, h, w = spatial_tuple
-            out = rearrange(fx, "b (d h w) c -> b c d h w", d=d, h=h, w=w)
-        if self.use_warp:
+            grid = rearrange(fx, "b (d h w) c -> b c d h w", d=d, h=h, w=w)
+        if self.projection is not None:
+            out = self.projection(grid)
+        else:
+            out = grid
+        if self.use_warp and collect_disps:
             return out, all_disps
         return out

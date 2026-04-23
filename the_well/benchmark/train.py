@@ -69,7 +69,13 @@ def train(
         torch.cuda.set_device(local_rank)
         device = torch.device("cuda")
         model = model.to(device)
-        model = DDP(model, device_ids=[local_rank])
+        model = DDP(
+            model,
+            device_ids=[local_rank],
+            find_unused_parameters=OmegaConf.select(
+                cfg, "ddp_find_unused_parameters", default=False
+            ),
+        )
     else:
         device = (
             torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")

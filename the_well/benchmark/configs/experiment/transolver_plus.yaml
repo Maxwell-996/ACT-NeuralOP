@@ -6,6 +6,10 @@ defaults:
 
 
 
+data:
+  batch_size: 4
+
+
 trainer:
   loss_fn:
     _target_: the_well.benchmark.metrics.MSE

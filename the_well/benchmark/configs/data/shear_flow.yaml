@@ -1,5 +1,5 @@
 _target_: the_well.data.WellDataModule
-batch_size: 4
+batch_size: 8
 well_base_path: /data/maxwell
 well_dataset_name: shear_flow
 use_normalization: True

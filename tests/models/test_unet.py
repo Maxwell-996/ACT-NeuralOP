@@ -41,9 +41,10 @@ def test_unet_classic_warp(dim_in, dim_out, n_spatial_dims, spatial_resolution):
         init_features=16,
     )
     x = torch.rand((batch_size, dim_in, *spatial_resolution))
+    model.eval()
     out, disps = model(x)
     assert out.shape == (batch_size, dim_out, *spatial_resolution)
-    assert len(disps) == 9
+    assert len(disps) == 2
     for d in disps:
         assert d.ndim == n_spatial_dims + 3
 
@@ -88,9 +89,9 @@ def test_unet_convnext_warp(dim_in, dim_out, n_spatial_dims, spatial_resolution)
         init_features=16,
     )
     x = torch.rand((batch_size, dim_in, *spatial_resolution))
+    model.eval()
     out, disps = model(x)
     assert out.shape == (batch_size, dim_out, *spatial_resolution)
-    n_disp = 2 * stages * blocks_per_stage + blocks_at_neck
-    assert len(disps) == n_disp
+    assert len(disps) == 2
     for d in disps:
         assert d.ndim == n_spatial_dims + 3

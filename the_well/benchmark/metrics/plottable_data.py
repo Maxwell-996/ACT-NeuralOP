@@ -93,6 +93,68 @@ def field_histograms(
     return out_dict
 
 
+def field_spatial_snapshots(
+    x: torch.Tensor | np.ndarray,
+    y: torch.Tensor | np.ndarray,
+    meta: WellMetadata,
+    output_dir: str,
+    epoch_number: int = 0,
+) -> dict:
+    """Save 2D PNGs of target, prediction, and absolute error per field.
+
+    Uses batch index 0 and the last rollout timestep. For 3D volumes, takes the same
+    middle slice along ``shape[-2]`` as :func:`make_video` (not the depth axis).
+    """
+    if isinstance(x, np.ndarray):
+        x = torch.from_numpy(x)
+    if isinstance(y, np.ndarray):
+        y = torch.from_numpy(y)
+    field_names = flatten_field_names(meta)
+    ndims = meta.n_spatial_dims
+    pred_bt = x[0, -1].detach().float().cpu()
+    ref_bt = y[0, -1].detach().float().cpu()
+    if ndims == 3:
+        w_mid = pred_bt.shape[-2] // 2
+        pred_bt = pred_bt[..., w_mid, :]
+        ref_bt = ref_bt[..., w_mid, :]
+
+    for i in range(x.shape[-1]):
+        name = field_names[i]
+        plane_p = pred_bt[..., i].numpy()
+        plane_r = ref_bt[..., i].numpy()
+        plane_p = np.nan_to_num(plane_p, nan=0.0, posinf=0.0, neginf=0.0)
+        plane_r = np.nan_to_num(plane_r, nan=0.0, posinf=0.0, neginf=0.0)
+        err = np.abs(plane_r - plane_p)
+        vmin, vmax = np.nanpercentile(plane_r, [0.5, 99.5])
+        if not np.isfinite(vmin) or not np.isfinite(vmax) or vmin >= vmax:
+            vmin, vmax = float(np.nanmin(plane_r)), float(np.nanmax(plane_r)) + 1e-8
+        err_max = float(np.nanpercentile(err, 99.5))
+        if not np.isfinite(err_max) or err_max <= 0.0:
+            err_max = max(float(np.nanmax(err)), 1e-8)
+        title = f"{name} spatial"
+        subdir = f"{output_dir}/{meta.dataset_name}/{title}"
+        os.makedirs(subdir, exist_ok=True)
+        fig, axes = plt.subplots(1, 3, figsize=(12, 3.5))
+        panels = [
+            (axes[0], plane_r, "Target", vmin, vmax, "viridis"),
+            (axes[1], plane_p, "Predicted", vmin, vmax, "viridis"),
+            (axes[2], err, "|Error|", 0.0, err_max, "inferno"),
+        ]
+        for ax, arr, capt, vmn, vmx, cmap in panels:
+            im = ax.imshow(
+                arr, origin="lower", cmap=cmap, vmin=vmn, vmax=vmx, aspect="auto"
+            )
+            ax.set_title(capt)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        fig.suptitle(f"{title} (epoch {epoch_number}, batch 0, t=-1)")
+        fig.tight_layout()
+        plt.savefig(f"{subdir}/epoch{epoch_number}.png", dpi=120)
+        plt.close(fig)
+    return {}
+
+
 def build_1d_power_spectrum(x, spatial_dims):
     x_fft = torch.fft.fftn(x, dim=spatial_dims, norm="ortho").abs().square()
     # Return the shifted sqrt power spectrum
@@ -130,9 +192,10 @@ def plot_power_spectrum_by_field(
 
     for i in range(x.shape[-1]):
         fig, ax = plt.subplots()
-        np_x_fft = x_fft[..., i].sqrt().cpu().numpy()
-        np_y_ftt = y_fft[..., i].sqrt().cpu().numpy()
-        np_res_ftt = res_fft[..., i].sqrt().cpu().numpy()
+        # ``build_1d_power_spectrum`` already applies ``.sqrt()`` to the power spectrum.
+        np_x_fft = x_fft[..., i].detach().cpu().numpy()
+        np_y_ftt = y_fft[..., i].detach().cpu().numpy()
+        np_res_ftt = res_fft[..., i].detach().cpu().numpy()
         title = f"{field_names[i]} averaged 1D power spectrum"
         ax.semilogy(
             axis,
@@ -185,7 +248,7 @@ def plot_all_time_metrics(
     output_dir: str,
     epoch_number: int = 0,
 ):
-    """Plot loss over time for all time metrics.
+    """Persist rollout loss curves as ``.npy`` files (no matplotlib PNG for this step).
 
     Args:
         time_logs: Dict of time metrics

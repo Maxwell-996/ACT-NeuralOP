@@ -917,6 +917,15 @@ class WellDataset(Dataset):
             sample["input_time_grid"] = data["time_grid"][: self.n_steps_input]  # Ti
             sample["output_time_grid"] = data["time_grid"][self.n_steps_input :]  # To
 
+        # Metadata can list constant spatial fields while a trajectory has none loaded
+        # (empty concat in _postprocess_data). Dropping the key makes formatters omit
+        # those channels while models are still sized with n_constant_fields.
+        if self.metadata.n_constant_fields > 0 and sample["constant_fields"].numel() == 0:
+            inp = sample["input_fields"]
+            sample["constant_fields"] = inp.new_zeros(
+                (*inp.shape[1:-1], self.metadata.n_constant_fields)
+            )
+
         return {k: v for k, v in sample.items() if v.numel() > 0}
 
     def __getitem__(self, index):

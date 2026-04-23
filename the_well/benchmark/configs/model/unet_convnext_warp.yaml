@@ -1,9 +1,8 @@
+# Baseline: ``unet_convnext.yaml``; this file only overrides class + warp-specific keys.
 _target_: the_well.benchmark.models.UNetConvNextWarp
 blocks_per_stage: 2
-blocks_at_neck: 1
 init_features: 42
-num_heads: 4
+num_heads: 16
 disp_net_branched: true
 max_disp: null
-warp_hidden_dim: 64
-gradient_checkpointing: false
+warp_hidden_dim: 16

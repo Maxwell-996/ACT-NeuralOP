@@ -8,9 +8,11 @@ mlp_ratio: 4.0
 slice_num: 32
 ref: 8
 unified_pos: false
-gradient_checkpointing: false
+gradient_checkpointing: true
 use_warp: false
-num_warp_heads: 4
+num_warp_heads: 16
 warp_disp_net_branched: true
 warp_max_disp: null
-warp_hidden_dim: 64
+warp_hidden_dim: 16
+# Final head when use_warp: Conv1d/2d/3d(1x1) -> GELU -> Conv(..., dim_out); ignored if use_warp is false.
+projection_channels: 128
