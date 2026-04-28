@@ -1,9 +1,9 @@
 _target_: the_well.benchmark.trainer.Trainer
-epochs: 40
-val_frequency: 2
-rollout_val_frequency: 4
-short_validation_length: 20
-max_rollout_steps: 30
+epochs: 300
+val_frequency: 20
+rollout_val_frequency: 40
+short_validation_length: 150
+max_rollout_steps: 200
 num_time_intervals: 4
 # Explicit rollout slices [s0,e0,s1,e1,...] for validation metrics (half-open [s,e)).
 # Set to null to restore log-spaced bins from num_time_intervals.

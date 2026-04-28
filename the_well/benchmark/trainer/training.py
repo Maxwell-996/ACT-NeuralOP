@@ -4,7 +4,6 @@ import time
 from typing import Any, Callable, Optional
 
 import numpy as np
-from sympy import false
 import torch
 import torch.distributed as dist
 import tqdm
@@ -16,8 +15,8 @@ from the_well.benchmark.metrics import (
     long_time_metrics,
     make_video,
     plot_all_time_metrics,
+    plot_validation_rollout_panel,
     validation_metric_suite,
-    validation_plots,
 )
 from the_well.data.data_formatter import (
     DefaultChannelsFirstFormatter,
@@ -434,6 +433,10 @@ class Trainer:
         validation_loss = 0.0
         field_names = flatten_field_names(self.dset_metadata, include_constants=False)
         dset_name = self.dset_metadata.dataset_name
+        viz_split_scope = (
+            f"epoch{epoch}/"
+            f"{valid_or_test.replace(os.sep, '_').replace('/', '_')}"
+        )
         loss_dict = {}
         time_logs = {}
         count = 0
@@ -453,6 +456,7 @@ class Trainer:
                 assert (
                     y_ref.shape == y_pred.shape
                 ), f"Mismatching shapes between reference {y_ref.shape} and prediction {y_pred.shape}"
+                batch_loss_scalars: dict[str, float] = {}
                 # Go through losses
                 for loss_fn in self.validation_suite:
                     # Mean over batch and time per field
@@ -462,6 +466,9 @@ class Trainer:
                         loss = {loss_fn.__class__.__name__: loss}
                     # Split the losses and update the logging dictionary
                     for k, v in loss.items():
+                        batch_loss_scalars[f"{loss_fn.__class__.__name__}/{k}"] = (
+                            float(v.detach().float().mean().cpu())
+                        )
                         sub_loss = v.mean(0)
                         new_losses, new_time_logs = self.split_up_losses(
                             sub_loss, k, dset_name, field_names
@@ -473,61 +480,84 @@ class Trainer:
                             loss_dict[loss_name] = (
                                 loss_dict.get(loss_name, 0.0) + loss_value / denom
                             )
+                if self._is_primary_process():
+                    try:
+                        plot_validation_rollout_panel(
+                            y_pred,
+                            y_ref,
+                            self.dset_metadata,
+                            self.viz_folder,
+                            epoch,
+                            i,
+                            sample_index=0,
+                            loss_scalars=batch_loss_scalars,
+                            split_scope=viz_split_scope,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "plot_validation_rollout_panel failed (epoch=%s, "
+                            "batch_idx=%s, viz_folder=%s)",
+                            epoch,
+                            i,
+                            self.viz_folder,
+                        )
+                    if self.make_rollout_videos and y_ref.shape[1] > 1:
+                        try:
+                            make_video(
+                                y_pred[0],
+                                y_ref[0],
+                                self.dset_metadata,
+                                self.viz_folder,
+                                epoch,
+                                val_dataloader_index=i,
+                                split_scope=viz_split_scope,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "make_video failed (epoch=%s, batch_idx=%s, "
+                                "viz_folder=%s); check ffmpeg and tensor shapes",
+                                epoch,
+                                i,
+                                self.viz_folder,
+                            )
                 count += 1
                 if not full and count >= self.short_validation_length:
                     break
 
-        # Last-batch plots (rank 0 only under DDP). Failures are logged so one bad plot
-        # does not hide others; see ``the_well.benchmark.metrics.validation_plots``.
-        if self._is_primary_process():
-            for plot_fn in validation_plots:
-                try:
-                    plot_fn(y_pred, y_ref, self.dset_metadata, self.viz_folder, epoch)
-                except Exception:
-                    logger.exception(
-                        "validation plot %s failed (epoch=%s, viz_folder=%s)",
-                        getattr(plot_fn, "__name__", str(plot_fn)),
-                        epoch,
-                        self.viz_folder,
-                    )
-            logger.info(
-                "Validation PNG plots (spectrum + histograms + spatial fields) live under %s/%s/",
-                self.viz_folder,
-                self.dset_metadata.dataset_name,
-            )
-            if y_ref.shape[1] > 1:
-                try:
-                    plot_all_time_metrics(
-                        time_logs, self.dset_metadata, self.viz_folder, epoch
-                    )
-                except Exception:
-                    logger.exception(
-                        "plot_all_time_metrics failed (epoch=%s, viz_folder=%s)",
-                        epoch,
-                        self.viz_folder,
-                    )
-                if self.make_rollout_videos:
-                    try:
-                        make_video(
-                            y_pred[0],
-                            y_ref[0],
-                            self.dset_metadata,
-                            self.viz_folder,
-                            epoch,
-                        )
-                    except Exception:
-                        logger.exception(
-                            "make_video failed (epoch=%s, viz_folder=%s); "
-                            "check ffmpeg and tensor shapes",
-                            epoch,
-                            self.viz_folder,
-                        )
-                logger.info(
-                    "Rollout time metrics (numpy only, not PNG): %s/%s/rollout_losses/epoch_%s/",
+        # Rollout loss curves from the metrics loop (not per-batch).
+        if (
+            self._is_primary_process()
+            and count > 0
+            and y_ref.shape[1] > 1
+            and time_logs
+        ):
+            try:
+                plot_all_time_metrics(
+                    time_logs,
+                    self.dset_metadata,
                     self.viz_folder,
-                    self.dset_metadata.dataset_name,
                     epoch,
+                    split_scope=viz_split_scope,
                 )
+            except Exception:
+                logger.exception(
+                    "plot_all_time_metrics failed (epoch=%s, viz_folder=%s)",
+                    epoch,
+                    self.viz_folder,
+                )
+            logger.info(
+                "Rollout time metrics (numpy): %s/%s/rollout_losses/",
+                self.viz_folder,
+                viz_split_scope,
+            )
+
+        if self._is_primary_process() and count > 0:
+            logger.info(
+                "Validation rollout panels (per val batch in loop, sample 0, all T): "
+                "%s/%s/ (dl*_*.png)",
+                self.viz_folder,
+                viz_split_scope,
+            )
 
         if self.is_distributed:
             for k in list(loss_dict.keys()):

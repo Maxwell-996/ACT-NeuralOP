@@ -1,5 +1,7 @@
 from functools import partial
 
+from huggingface_hub import pause_space
+
 from the_well.benchmark.models.deformer import CONCAT_IDENTITY_COORDS_FOR_DISP
 
 import torch
@@ -29,6 +31,7 @@ class MultiHeadWarpBlock3d(nn.Module):
         use_norm=True,
         disp_net_branched: bool = True,
         skip_output_norm: bool = False,
+        hidden_channels=16,
     ):
         super().__init__()
         self.num_heads = num_heads
@@ -38,9 +41,9 @@ class MultiHeadWarpBlock3d(nn.Module):
         self.use_norm = use_norm
         self.disp_net_branched = disp_net_branched
         self.skip_output_norm = skip_output_norm
-
+        self.hidden_channels = hidden_channels
         extra_disp_c = 3 if CONCAT_IDENTITY_COORDS_FOR_DISP else 0
-        disp_in = in_channels + extra_disp_c
+        disp_in = self.hidden_channels + extra_disp_c
         if disp_net_branched:
             h = max(hidden_dim // 3, 8)
             self.disp_net = nn.ModuleDict(
@@ -52,20 +55,8 @@ class MultiHeadWarpBlock3d(nn.Module):
             )
             fuse_in = h * 3
         else:
-            h = max(hidden_dim, 8)
-            self.disp_net = nn.ModuleDict(
-                {
-                    "branch_3x3": nn.Sequential(
-                        nn.Conv3d(disp_in, h, 3, padding=1),
-                        nn.GroupNorm(1, h),
-                        nn.GELU(),
-                        nn.Conv3d(h, h, 3, padding=1),
-                        nn.GroupNorm(1, h),
-                        nn.GELU(),
-                    )
-                }
-            )
-            fuse_in = h
+            raise ValueError("disp_net_branched must be True")
+            
         self.disp_fuse = nn.Sequential(
             nn.GELU(),
             nn.Conv3d(fuse_in, 3, 1),
@@ -73,8 +64,8 @@ class MultiHeadWarpBlock3d(nn.Module):
         nn.init.zeros_(self.disp_fuse[-1].weight)
         nn.init.zeros_(self.disp_fuse[-1].bias)
 
-        self.value_proj = nn.Conv3d(in_channels, in_channels * num_heads, 1)
-        self.out_proj = nn.Conv3d(in_channels * num_heads, out_channels, 1)
+        self.value_proj = nn.Conv3d(in_channels, num_heads * self.hidden_channels, 1)
+        self.out_proj = nn.Conv3d(num_heads * self.hidden_channels, out_channels, 1)
         self.norm = nn.GroupNorm(1, out_channels)
         self.residual_proj = (
             nn.Conv3d(in_channels, out_channels, 1) if in_channels != out_channels else None
@@ -177,10 +168,12 @@ class MultiHeadWarpBlock3d(nn.Module):
         return warped.view(B, nh * C, D, H, W)
 
     def forward(self, x: torch.Tensor):
-        B, C, D, H, W = x.shape
+        B, _, D, H, W = x.shape
         nh = self.num_heads
+        C = self.hidden_channels
         n_pack = B * nh
-        value_heads = self.value_proj(x).view(n_pack, C, D, H, W)
+        
+        value_heads = self.value_proj(x).reshape(n_pack, C, D, H, W)
         if CONCAT_IDENTITY_COORDS_FOR_DISP:
             coords = self.identity_coord_channels_for_disp(x, n_pack)
             disp_in = torch.cat([value_heads, coords], dim=1)

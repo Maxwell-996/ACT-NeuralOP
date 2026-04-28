@@ -56,7 +56,8 @@ viz/
 venv_benchmark_well/
 wellbench/
 benchmarking_results/
-
+the_well/benchmark/experiments.bak/
+the_well/benchmark/experiments/
 # Ignore logs and temporary files
 *.log
 *.tmp

@@ -22,6 +22,7 @@ def field_histograms(
     epoch_number: int = 0,
     bins: int = 100,
     title: str = None,
+    val_dataloader_index: int | None = None,
 ):
     """
     Compute histograms of the field values for tensors
@@ -44,6 +45,7 @@ def field_histograms(
         y = torch.from_numpy(y)
     field_names = flatten_field_names(meta)
     out_dict = {}
+    _idx = f"_idx{val_dataloader_index}" if val_dataloader_index is not None else ""
     for i in range(x.shape[-1]):
         fig, ax = plt.subplots()
         title = f"{field_names[i]} Histogram"
@@ -75,18 +77,18 @@ def field_histograms(
         os.makedirs(f"{output_dir}/{meta.dataset_name}/{title}/", exist_ok=True)
         # Save to disk
         plt.savefig(
-            f"{output_dir}/{meta.dataset_name}/{title}/epoch{epoch_number}_{title}.png"
+            f"{output_dir}/{meta.dataset_name}/{title}/epoch{epoch_number}{_idx}_{title}.png"
         )
         np.save(
-            f"{output_dir}/{meta.dataset_name}/{title}/epoch{epoch_number}_xhist.npy",
+            f"{output_dir}/{meta.dataset_name}/{title}/epoch{epoch_number}{_idx}_xhist.npy",
             x_hist,
         )
         np.save(
-            f"{output_dir}/{meta.dataset_name}/{title}/epoch{epoch_number}_yhist.npy",
+            f"{output_dir}/{meta.dataset_name}/{title}/epoch{epoch_number}{_idx}_yhist.npy",
             y_hist,
         )
         np.save(
-            f"{output_dir}/{meta.dataset_name}/{title}/epoch{epoch_number}_bins.npy",
+            f"{output_dir}/{meta.dataset_name}/{title}/epoch{epoch_number}{_idx}_bins.npy",
             use_bins,
         )
         plt.close()
@@ -99,11 +101,15 @@ def field_spatial_snapshots(
     meta: WellMetadata,
     output_dir: str,
     epoch_number: int = 0,
+    val_dataloader_index: int | None = None,
 ) -> dict:
-    """Save 2D PNGs of target, prediction, and absolute error per field.
+    """Save 2D PNGs of target, prediction, and absolute error per field, batch item, and time.
 
-    Uses batch index 0 and the last rollout timestep. For 3D volumes, takes the same
-    middle slice along ``shape[-2]`` as :func:`make_video` (not the depth axis).
+    If ``val_dataloader_index`` is set (typical validation pass), saves every batch element
+    ``b`` and rollout step ``t`` as ``epoch{e}_idx{i}_b{b}_t{t}.png``. If ``None``, only
+    ``b=0`` is used (backward compatible filenames ``epoch{e}_t{t}.png``).
+
+    For 3D volumes, takes the same middle slice along ``shape[-2]`` as :func:`make_video`.
     """
     if isinstance(x, np.ndarray):
         x = torch.from_numpy(x)
@@ -111,48 +117,170 @@ def field_spatial_snapshots(
         y = torch.from_numpy(y)
     field_names = flatten_field_names(meta)
     ndims = meta.n_spatial_dims
-    pred_bt = x[0, -1].detach().float().cpu()
-    ref_bt = y[0, -1].detach().float().cpu()
-    if ndims == 3:
-        w_mid = pred_bt.shape[-2] // 2
-        pred_bt = pred_bt[..., w_mid, :]
-        ref_bt = ref_bt[..., w_mid, :]
+    n_time = x.shape[1]
+    batch_range = (
+        range(x.shape[0]) if val_dataloader_index is not None else range(1)
+    )
+    _idx = f"_idx{val_dataloader_index}" if val_dataloader_index is not None else ""
 
-    for i in range(x.shape[-1]):
-        name = field_names[i]
-        plane_p = pred_bt[..., i].numpy()
-        plane_r = ref_bt[..., i].numpy()
-        plane_p = np.nan_to_num(plane_p, nan=0.0, posinf=0.0, neginf=0.0)
-        plane_r = np.nan_to_num(plane_r, nan=0.0, posinf=0.0, neginf=0.0)
-        err = np.abs(plane_r - plane_p)
-        vmin, vmax = np.nanpercentile(plane_r, [0.5, 99.5])
-        if not np.isfinite(vmin) or not np.isfinite(vmax) or vmin >= vmax:
-            vmin, vmax = float(np.nanmin(plane_r)), float(np.nanmax(plane_r)) + 1e-8
-        err_max = float(np.nanpercentile(err, 99.5))
-        if not np.isfinite(err_max) or err_max <= 0.0:
-            err_max = max(float(np.nanmax(err)), 1e-8)
-        title = f"{name} spatial"
-        subdir = f"{output_dir}/{meta.dataset_name}/{title}"
-        os.makedirs(subdir, exist_ok=True)
-        fig, axes = plt.subplots(1, 3, figsize=(12, 3.5))
-        panels = [
-            (axes[0], plane_r, "Target", vmin, vmax, "viridis"),
-            (axes[1], plane_p, "Predicted", vmin, vmax, "viridis"),
-            (axes[2], err, "|Error|", 0.0, err_max, "inferno"),
-        ]
-        for ax, arr, capt, vmn, vmx, cmap in panels:
-            im = ax.imshow(
-                arr, origin="lower", cmap=cmap, vmin=vmn, vmax=vmx, aspect="auto"
-            )
-            ax.set_title(capt)
-            ax.set_xticks([])
-            ax.set_yticks([])
-            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-        fig.suptitle(f"{title} (epoch {epoch_number}, batch 0, t=-1)")
-        fig.tight_layout()
-        plt.savefig(f"{subdir}/epoch{epoch_number}.png", dpi=120)
-        plt.close(fig)
+    for batch_idx in batch_range:
+        for t_idx in range(n_time):
+            pred_bt = x[batch_idx, t_idx].detach().float().cpu()
+            ref_bt = y[batch_idx, t_idx].detach().float().cpu()
+            if ndims == 3:
+                w_mid = pred_bt.shape[-2] // 2
+                pred_bt = pred_bt[..., w_mid, :]
+                ref_bt = ref_bt[..., w_mid, :]
+
+            for i in range(x.shape[-1]):
+                name = field_names[i]
+                plane_p = pred_bt[..., i].numpy()
+                plane_r = ref_bt[..., i].numpy()
+                plane_p = np.nan_to_num(plane_p, nan=0.0, posinf=0.0, neginf=0.0)
+                plane_r = np.nan_to_num(plane_r, nan=0.0, posinf=0.0, neginf=0.0)
+                err = np.abs(plane_r - plane_p)
+                vmin, vmax = np.nanpercentile(plane_r, [0.5, 99.5])
+                if not np.isfinite(vmin) or not np.isfinite(vmax) or vmin >= vmax:
+                    vmin, vmax = (
+                        float(np.nanmin(plane_r)),
+                        float(np.nanmax(plane_r)) + 1e-8,
+                    )
+                err_max = float(np.nanpercentile(err, 99.5))
+                if not np.isfinite(err_max) or err_max <= 0.0:
+                    err_max = max(float(np.nanmax(err)), 1e-8)
+                title = f"{name} spatial"
+                subdir = f"{output_dir}/{meta.dataset_name}/{title}"
+                os.makedirs(subdir, exist_ok=True)
+                fig, axes = plt.subplots(1, 3, figsize=(12, 3.5))
+                panels = [
+                    (axes[0], plane_r, "Target", vmin, vmax, "viridis"),
+                    (axes[1], plane_p, "Predicted", vmin, vmax, "viridis"),
+                    (axes[2], err, "|Error|", 0.0, err_max, "inferno"),
+                ]
+                for ax, arr, capt, vmn, vmx, cmap in panels:
+                    im = ax.imshow(
+                        arr, origin="lower", cmap=cmap, vmin=vmn, vmax=vmx, aspect="auto"
+                    )
+                    ax.set_title(capt)
+                    ax.set_xticks([])
+                    ax.set_yticks([])
+                    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+                fig.suptitle(
+                    f"{title} (epoch {epoch_number}, dataloader idx {val_dataloader_index}, "
+                    f"batch {batch_idx}, t={t_idx})"
+                    if val_dataloader_index is not None
+                    else f"{title} (epoch {epoch_number}, batch {batch_idx}, t={t_idx})"
+                )
+                fig.tight_layout()
+                if val_dataloader_index is not None:
+                    fname = f"epoch{epoch_number}{_idx}_b{batch_idx}_t{t_idx}.png"
+                else:
+                    fname = f"epoch{epoch_number}_t{t_idx}.png"
+                plt.savefig(f"{subdir}/{fname}", dpi=120)
+                plt.close(fig)
     return {}
+
+
+def _spatial_plane_channel(
+    vol: torch.Tensor, ndims: int, channel_index: int
+) -> np.ndarray:
+    """``vol`` is (*spatial, C) channels-last; return 2D ``H,W`` for imshow."""
+    x = vol[..., channel_index].detach().float().cpu()
+    if ndims == 3:
+        mid = x.shape[-2] // 2
+        x = x[..., mid, :]
+    return np.nan_to_num(x.numpy(), nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _dataset_viz_root(
+    output_dir: str, dataset_name: str, split_scope: str | None
+) -> str:
+    """Under ``output_dir``: ``{split_scope}`` if set, else ``{dataset_name}`` (legacy)."""
+    if split_scope:
+        return f"{output_dir}/{split_scope}"
+    return f"{output_dir}/{dataset_name}"
+
+
+def plot_validation_rollout_panel(
+    y_pred: torch.Tensor | np.ndarray,
+    y_ref: torch.Tensor | np.ndarray,
+    meta: WellMetadata,
+    output_dir: str,
+    epoch: int,
+    dataloader_batch_index: int,
+    *,
+    sample_index: int = 0,
+    loss_scalars: dict[str, float] | None = None,
+    split_scope: str | None = None,
+) -> None:
+    """One figure per field: rows = rollout time, cols = Target | Pred | |err| (sample ``sample_index``).
+
+    If rollout length is 1, a single row is used. Optional ``loss_scalars`` (e.g. per-metric
+    means for this batch) are shown in the figure suptitle.
+
+    When ``split_scope`` is set (e.g. ``epoch3/test``), figures go under
+    ``{output_dir}/{split_scope}/`` (no dataset subfolder, no ``validation_rollout``).
+    """
+    if isinstance(y_pred, np.ndarray):
+        y_pred = torch.from_numpy(y_pred)
+    if isinstance(y_ref, np.ndarray):
+        y_ref = torch.from_numpy(y_ref)
+    ndims = meta.n_spatial_dims
+    field_names = flatten_field_names(meta, include_constants=False)
+    n_time = y_pred.shape[1]
+    n_fields = y_pred.shape[-1]
+    root = _dataset_viz_root(output_dir, meta.dataset_name, split_scope)
+    base = root if split_scope else f"{root}/validation_rollout"
+    os.makedirs(base, exist_ok=True)
+
+    loss_lines = ""
+    if loss_scalars:
+        parts = [f"{k}={v:.6g}" for k, v in sorted(loss_scalars.items())]
+        loss_lines = " | ".join(parts)[:900]
+
+    for fi in range(n_fields):
+        fname = field_names[fi].replace("/", "_")
+        fig, axes = plt.subplots(
+            n_time, 3, figsize=(12, 3.5 * max(n_time, 1)), squeeze=False
+        )
+        for t in range(n_time):
+            plane_r = _spatial_plane_channel(y_ref[sample_index, t], ndims, fi)
+            plane_p = _spatial_plane_channel(y_pred[sample_index, t], ndims, fi)
+            err = np.abs(plane_r - plane_p)
+            vmin, vmax = np.nanpercentile(plane_r, [0.5, 99.5])
+            if not np.isfinite(vmin) or not np.isfinite(vmax) or vmin >= vmax:
+                vmin, vmax = float(np.nanmin(plane_r)), float(np.nanmax(plane_r)) + 1e-8
+            err_max = float(np.nanpercentile(err, 99.5))
+            if not np.isfinite(err_max) or err_max <= 0.0:
+                err_max = max(float(np.nanmax(err)), 1e-8)
+            row = axes[t]
+            panels = [
+                (row[0], plane_r, "Target", vmin, vmax, "viridis"),
+                (row[1], plane_p, "Predicted", vmin, vmax, "viridis"),
+                (row[2], err, "|Error|", 0.0, err_max, "inferno"),
+            ]
+            for ax, arr, capt, vmn, vmx, cmap in panels:
+                im = ax.imshow(
+                    arr, origin="lower", cmap=cmap, vmin=vmn, vmax=vmx, aspect="auto"
+                )
+                ax.set_title(f"t={t} {capt}")
+                ax.set_xticks([])
+                ax.set_yticks([])
+                fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        st = (
+            f"{field_names[fi]} | epoch {epoch} | dl_batch {dataloader_batch_index} | "
+            f"sample {sample_index} | T={n_time}"
+        )
+        if loss_lines:
+            st = f"{st}\n{loss_lines}"
+        fig.suptitle(st, fontsize=10)
+        fig.tight_layout()
+        if split_scope:
+            out = f"{base}/dl{dataloader_batch_index}_{fname}.png"
+        else:
+            out = f"{base}/epoch{epoch}_dl{dataloader_batch_index}_{fname}.png"
+        plt.savefig(out, dpi=120)
+        plt.close(fig)
 
 
 def build_1d_power_spectrum(x, spatial_dims):
@@ -168,6 +296,7 @@ def plot_power_spectrum_by_field(
     metadata: WellMetadata,
     output_dir: str,
     epoch_number: int = 0,
+    val_dataloader_index: int | None = None,
 ):
     """
     Plot the power spectrum of the input tensor x and y.
@@ -184,6 +313,7 @@ def plot_power_spectrum_by_field(
     if isinstance(y, np.ndarray):
         y = torch.from_numpy(y)
     field_names = flatten_field_names(metadata)
+    _idx = f"_idx{val_dataloader_index}" if val_dataloader_index is not None else ""
     spatial_dims = tuple(range(-metadata.n_spatial_dims - 1, -1))
     y_fft = build_1d_power_spectrum(y, spatial_dims)
     x_fft = build_1d_power_spectrum(x, spatial_dims)
@@ -225,17 +355,17 @@ def plot_power_spectrum_by_field(
         subdir = f"{output_dir}/{metadata.dataset_name}/{title}"
         os.makedirs(subdir, exist_ok=True)
         # Save to disk
-        plt.savefig(f"{subdir}/epoch{epoch_number}.png")
+        plt.savefig(f"{subdir}/epoch{epoch_number}{_idx}.png")
         np.save(
-            f"{subdir}/epoch{epoch_number}_x.npy",
+            f"{subdir}/epoch{epoch_number}{_idx}_x.npy",
             np_x_fft,
         )
         np.save(
-            f"{subdir}/epoch{epoch_number}_y.npy",
+            f"{subdir}/epoch{epoch_number}{_idx}_y.npy",
             np_y_ftt,
         )
         np.save(
-            f"{subdir}/epoch{epoch_number}_res.npy",
+            f"{subdir}/epoch{epoch_number}{_idx}_res.npy",
             np_res_ftt,
         )
         plt.close()
@@ -247,6 +377,8 @@ def plot_all_time_metrics(
     metadata: WellMetadata,
     output_dir: str,
     epoch_number: int = 0,
+    *,
+    split_scope: str | None = None,
 ):
     """Persist rollout loss curves as ``.npy`` files (no matplotlib PNG for this step).
 
@@ -255,18 +387,26 @@ def plot_all_time_metrics(
         metadata: Metadata object associated with dset
         output_dir: Directory to save the plots
         epoch_number: Current epoch number
+        split_scope: If set (e.g. ``epoch3/valid``), writes under
+            ``{output_dir}/{split_scope}/rollout_losses/``; otherwise legacy layout
+            ``{dataset}/rollout_losses/epoch_{epoch_number}/``.
     """
-    os.makedirs(
-        f"{output_dir}/{metadata.dataset_name}/rollout_losses/epoch_{epoch_number}",
-        exist_ok=True,
-    )
-    for k, v in time_logs.items():
-        v = np.array(v)
-        title = k.split("/")[-1]
-        np.save(
-            f"{output_dir}/{metadata.dataset_name}/rollout_losses/epoch_{epoch_number}/{title}.npy",
-            v,
+    if split_scope:
+        out_root = f"{output_dir}/{split_scope}/rollout_losses"
+        os.makedirs(out_root, exist_ok=True)
+        for k, v in time_logs.items():
+            v = np.array(v)
+            title = k.split("/")[-1]
+            np.save(f"{out_root}/{title}.npy", v)
+    else:
+        legacy = (
+            f"{output_dir}/{metadata.dataset_name}/rollout_losses/epoch_{epoch_number}"
         )
+        os.makedirs(legacy, exist_ok=True)
+        for k, v in time_logs.items():
+            v = np.array(v)
+            title = k.split("/")[-1]
+            np.save(f"{legacy}/{title}.npy", v)
     return dict()  # Keeping to avoid breaking downstream code
 
 
@@ -295,10 +435,14 @@ def make_video(
     epoch_number: int = 0,
     field_name_overrides: List[str] = None,
     size_multiplier: float = 1.0,
+    val_dataloader_index: int | None = None,
+    split_scope: str | None = None,
 ):
     """Make a video of the rollout comparison with improved aesthetics and speed.
 
     Predicted/true are 2/3D channels last tensors.
+    When ``split_scope`` is set, videos go under
+    ``{output_dir}/{split_scope}/rollout_video/``.
     """
     if field_name_overrides is not None:
         field_names = field_name_overrides
@@ -378,9 +522,11 @@ def make_video(
         interpolation = "lanczos"
 
     # Setup output path
-    write_path = f"{output_dir}/{metadata.dataset_name}/rollout_video"
+    root = _dataset_viz_root(output_dir, metadata.dataset_name, split_scope)
+    write_path = f"{root}/rollout_video"
     os.makedirs(write_path, exist_ok=True)
-    output_file = f"{write_path}/epoch{epoch_number}_{dset_name}.mp4"
+    _idx = f"_idx{val_dataloader_index}" if val_dataloader_index is not None else ""
+    output_file = f"{write_path}/epoch{epoch_number}{_idx}_{dset_name}.mp4"
 
     n_frames = true_images.shape[0]
     fps = max(5, min(16, int(n_frames / 8)))

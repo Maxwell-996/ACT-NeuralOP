@@ -1,6 +1,7 @@
 import logging
 import os
 import os.path as osp
+from datetime import datetime
 
 import hydra
 import torch
@@ -165,13 +166,17 @@ def main(cfg: DictConfig):
 
     wandb_logged_cfg = OmegaConf.to_container(cfg, resolve=True)
     wandb_logged_cfg["experiment_folder"] = experiment_folder
+    wandb_run_name = experiment_name
+    if OmegaConf.select(cfg, "wandb_append_launch_timestamp", default=False):
+        wandb_run_name = f"{experiment_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     if rank == 0:
+        logger.info("WandB run name: %s", wandb_run_name)
         wandb.init(
             dir=experiment_folder,
             project=cfg.wandb_project_name,
             group=f"{cfg.data.well_dataset_name}",
             config=wandb_logged_cfg,
-            name=experiment_name,
+            name=wandb_run_name,
             resume=True,
         )
     else:

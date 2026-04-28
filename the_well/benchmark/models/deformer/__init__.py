@@ -29,6 +29,7 @@ class MultiHeadWarpBlock(nn.Module):
         use_norm=True,
         disp_net_branched: bool = True,
         skip_output_norm: bool = False,
+        hidden_channels=16,
     ):
         super().__init__()
         self.num_heads = num_heads
@@ -38,10 +39,10 @@ class MultiHeadWarpBlock(nn.Module):
         self.use_norm = use_norm
         self.disp_net_branched = disp_net_branched
         self.skip_output_norm = skip_output_norm
-
-        self.value_proj = nn.Conv2d(in_channels, num_heads * in_channels, 1)
+        self.hidden_channels = hidden_channels
+        self.value_proj = nn.Conv2d(in_channels, num_heads * self.hidden_channels, 1)
         extra_disp_c = 2 if CONCAT_IDENTITY_COORDS_FOR_DISP else 0
-        disp_in = in_channels + extra_disp_c
+        disp_in = self.hidden_channels + extra_disp_c
         if disp_net_branched:
             h = max(hidden_dim // 3, 8)
             self.disp_net = nn.ModuleDict(
@@ -76,44 +77,29 @@ class MultiHeadWarpBlock(nn.Module):
         # self.disp_net = DispNet(in_channels, num_heads, hidden_dim)
 
         
-        self.out_proj = nn.Conv2d(num_heads * in_channels, out_channels, 1)
+        self.out_proj = nn.Conv2d(num_heads * self.hidden_channels, out_channels, 1)
         self.norm = nn.GroupNorm(1, out_channels)
         self.residual_proj = nn.Conv2d(in_channels, out_channels, 1) if in_channels != out_channels else None
-        self._identity_grid_hw: tuple[int, int] | None = None
-        self._identity_grid_template: torch.Tensor | None = None
+        self._id_grid_key: tuple[int, int, torch.device] | None = None
+        self._id_grid: torch.Tensor | None = None
 
-    def create_grid(self, x):
-        _, _, H, W = x.shape
-        dev = x.device
-        cache_key = (H, W, dev)
-        tpl = self._identity_grid_template
-        if (
-            self._identity_grid_hw != cache_key
-            or tpl is None
-            or tpl.device != dev
-        ):
-            grid_y, grid_x = torch.meshgrid(
+    def _identity_grid_hw2(self, x: torch.Tensor) -> torch.Tensor:
+        """``(1, H, W, 2)`` ``grid_sample`` coords (x, y); rebuilt when ``H``, ``W``, or device changes."""
+        key = (x.size(-2), x.size(-1), x.device)
+        if self._id_grid_key != key or self._id_grid is None:
+            H, W, dev = key
+            gy, gx = torch.meshgrid(
                 torch.linspace(-1, 1, H, device=dev),
                 torch.linspace(-1, 1, W, device=dev),
                 indexing="ij",
             )
-            # (1, H, W, 2): normalized (x,y) for grid_sample; same tensor backs disp coord concat.
-            self._identity_grid_template = (
-                torch.stack([grid_x, grid_y], dim=-1).unsqueeze(0)
-            )
-            self._identity_grid_hw = cache_key
-        return self._identity_grid_template
-
-    def cached_identity_grid_hw2(self, x: torch.Tensor) -> torch.Tensor:
-        """Return ``(1, H, W, 2)`` normalized (x, y), updating :attr:`_identity_grid_template` if needed."""
-        return self.create_grid(x)
+            self._id_grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)
+            self._id_grid_key = key
+        return self._id_grid
 
     def identity_coord_channels_for_disp(self, x: torch.Tensor, n_pack: int) -> torch.Tensor:
-        """``(n_pack, 2, H, W)`` xy channels copied from :attr:`_identity_grid_template` (via :meth:`cached_identity_grid_hw2`)."""
-        self.cached_identity_grid_hw2(x)
-        tpl = self._identity_grid_template
-        assert tpl is not None
-        xy = tpl[0].permute(2, 0, 1).contiguous()
+        """``(n_pack, 2, H, W)`` xy channels from the cached identity grid."""
+        xy = self._identity_grid_hw2(x)[0].permute(2, 0, 1).contiguous()
         return xy.unsqueeze(0).expand(n_pack, -1, -1, -1)
 
     def _disp_features(self, x: torch.Tensor) -> torch.Tensor:
@@ -142,7 +128,7 @@ class MultiHeadWarpBlock(nn.Module):
         ``1.05`` folds like the old global ``remainder``, while ``1.0`` stays ``1.0``.
         """
         delta = disp.movedim(1, -1)
-        grid = self.create_grid(x) + delta
+        grid = self._identity_grid_hw2(x) + delta
         wrapped = torch.remainder(grid + 1.0, 2.0) - 1.0
         outside = (grid > 1.0) | (grid < -1.0)
         return torch.where(outside, wrapped, grid)
@@ -174,9 +160,10 @@ class MultiHeadWarpBlock(nn.Module):
         return warped.view(B, nh * C, H, W)
 
     def forward(self, x: torch.Tensor):
-        B, C, H, W = x.shape
+        B, _, H, W = x.shape
         nh = self.num_heads
-        
+        C = self.hidden_channels
+
         n_pack = B * nh
         value_heads = self.value_proj(x).reshape(B, nh, C, H, W).reshape(n_pack, C, H, W)
         if CONCAT_IDENTITY_COORDS_FOR_DISP:
@@ -361,7 +348,7 @@ class Deformer_Fno_Backbone(nn.Module):
                     MultiHeadWarpBlock(
                         hidden_channels,
                         hidden_channels,
-                        num_heads,
+                        num_heads= num_heads,
                         use_norm=True,
                         disp_net_branched=disp_net_branched,
                         max_disp=warp_max_disp,

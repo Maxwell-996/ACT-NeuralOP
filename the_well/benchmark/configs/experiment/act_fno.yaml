@@ -1,0 +1,13 @@
+# @package _global_
+defaults:
+  - /data: active_matter
+  - /model: deformer_fno
+  - /lr_scheduler: step_lr
+
+
+trainer:
+  loss_fn:
+    _target_: the_well.benchmark.metrics.MSE
+  formatter: channels_first_default
+
+name: deformer_fno

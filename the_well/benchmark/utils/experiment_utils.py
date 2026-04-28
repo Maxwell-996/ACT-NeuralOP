@@ -1,9 +1,99 @@
 import logging
 import os
 import os.path as osp
+import time
+from datetime import datetime
 from typing import Tuple
 
 from omegaconf import DictConfig, OmegaConf
+
+
+def _list_run_subdirs(base_experiment_folder: str) -> list[str]:
+    """Names of direct child directories under ``base_experiment_folder``."""
+    if not osp.isdir(base_experiment_folder):
+        return []
+    return sorted(
+        name
+        for name in os.listdir(base_experiment_folder)
+        if osp.isdir(osp.join(base_experiment_folder, name))
+    )
+
+
+def _latest_run_dir(base_experiment_folder: str) -> str | None:
+    """Full path to the child run directory with the newest modification time, or ``None``."""
+    names = _list_run_subdirs(base_experiment_folder)
+    if not names:
+        return None
+    latest_name = max(
+        names,
+        key=lambda d: osp.getmtime(osp.join(base_experiment_folder, d)),
+    )
+    return osp.join(base_experiment_folder, latest_name)
+
+
+def _new_timestamped_run_dir(base_experiment_folder: str) -> str:
+    """Return ``.../base/<YYYYMMDD_HHMMSS>`` or ``..._<n>`` if that name already exists."""
+    os.makedirs(base_experiment_folder, exist_ok=True)
+    base_name = datetime.now().strftime("%Y%m%d_%H%M%S")
+    candidate = base_name
+    n = 0
+    while osp.exists(osp.join(base_experiment_folder, candidate)):
+        n += 1
+        candidate = f"{base_name}_{n}"
+    return osp.join(base_experiment_folder, candidate)
+
+
+def _torchrun_rank_world() -> tuple[int, int]:
+    """``(rank, world_size)`` from the launcher env before ``init_process_group``."""
+    if "RANK" not in os.environ or "WORLD_SIZE" not in os.environ:
+        return 0, 1
+    return int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+
+
+def _allocate_run_dir_ddp(
+    base_experiment_folder: str, logger: logging.Logger
+) -> str:
+    """Single new run directory for all ranks (torchrun / DDP).
+
+    Rank 0 picks a fresh timestamped path and writes it to a marker file keyed by this
+    process group's rendezvous; other ranks poll the same file. Avoids each rank creating
+    its own subdirectory under ``base_experiment_folder``.
+    """
+    rank, world_size = _torchrun_rank_world()
+    if world_size <= 1:
+        return _new_timestamped_run_dir(base_experiment_folder)
+
+    os.makedirs(base_experiment_folder, exist_ok=True)
+    slot = (
+        f"{os.environ.get('MASTER_ADDR', 'localhost')}_"
+        f"{os.environ.get('MASTER_PORT', '0')}_"
+        f"{os.getppid()}"
+    )
+    stamp = osp.join(base_experiment_folder, f".ddp_experiment_dir_{slot}.txt")
+    tmp = stamp + ".tmp"
+
+    if rank == 0:
+        chosen = _new_timestamped_run_dir(base_experiment_folder)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(chosen)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, stamp)
+        logger.info("DDP: rank 0 chose experiment_folder=%s", chosen)
+        return chosen
+
+    deadline = time.time() + 600.0
+    while time.time() < deadline:
+        if osp.isfile(stamp):
+            with open(stamp, encoding="utf-8") as f:
+                chosen = f.read().strip()
+            if chosen:
+                logger.info("DDP: rank %s using experiment_folder=%s", rank, chosen)
+                return chosen
+        time.sleep(0.05)
+    raise RuntimeError(
+        f"Timed out waiting for rank 0 to write experiment path marker {stamp}"
+    )
 
 
 def configure_paths(experiment_folder):
@@ -34,8 +124,11 @@ def configure_experiment(
 
     If the user provides overrides for the folder/checkpoint/config, use them.
 
-    If folder isn't provided, construct default. If autoresume or validation_mode is enabled,
-    look for the most recent run under that directory and take the config and weights from it.
+    If folder isn't provided, construct default. New runs use a timestamp subdirectory
+    (with optional numeric suffix if the name exists). Under torchrun/DDP, only rank 0
+    picks the name and broadcasts it via a marker file so all processes share one folder.
+    If autoresume or validation_mode is enabled, the run with the newest directory mtime
+    under that experiment is chosen (works with legacy numeric run ids and timestamps).
 
     If checkpoint is provided, use it to override any weights obtained until now. If
     any checkpoint is available either in the folder or checkpoint override, this
@@ -64,20 +157,17 @@ def configure_experiment(
     checkpoint_file = cfg.checkpoint_override  # Default is ""
     config_file = cfg.config_override  # Default is ""
     validation_mode = cfg.validation_mode
-    # If using default naming, check for auto-resume, otherwise make a new folder with default name
+    # If using default naming: timestamped new dir, or latest subdir for val/auto_resume.
     if len(experiment_folder) == 0:
-        if osp.exists(base_experiment_folder):
-            prev_runs = sorted(os.listdir(base_experiment_folder), key=lambda x: int(x))
-        else:
-            prev_runs = []
-        if (validation_mode or cfg.auto_resume) and len(prev_runs) > 0:
-            experiment_folder = osp.join(base_experiment_folder, prev_runs[-1])
+        latest = _latest_run_dir(base_experiment_folder)
+        if (validation_mode or cfg.auto_resume) and latest is not None:
+            experiment_folder = latest
         elif validation_mode:
             raise ValueError(
                 f"Validation mode enabled but no previous runs found in {base_experiment_folder}."
             )
         else:
-            experiment_folder = osp.join(base_experiment_folder, str(len(prev_runs)))
+            experiment_folder = _allocate_run_dir_ddp(base_experiment_folder, logger)
     # Now check for default checkpoint options - if override used, ignore
     if osp.exists(experiment_folder) and len(checkpoint_file) == 0:
         last_chpt = osp.join(experiment_folder, "checkpoints", "recent.pt")

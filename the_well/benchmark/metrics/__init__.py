@@ -4,6 +4,7 @@ from .plottable_data import (
     make_video,
     plot_all_time_metrics,
     plot_power_spectrum_by_field,
+    plot_validation_rollout_panel,
 )
 from .disp_tv import tv_loss_disp, tv_loss_disps
 from .h1 import H1RelLoss
@@ -33,7 +34,7 @@ __all__ = [
 long_time_metrics = ["VRMSE", "RMSE", "binned_spectral_mse", "PearsonR"]
 validation_metric_suite = [
     # RMSE(),
-    # NRMSE(),
+    NRMSE(),
     # LInfinity(),
     VRMSE(),
     # binned_spectral_mse(),
