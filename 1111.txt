@@ -1,0 +1,4 @@
+ CUDA_VISIBLE_DEVICES=4 \
+/home/user/.conda/envs/thewell/bin/python  train.py \
+  experiment=vanilla_convnext server=local data=shallow_water \
+  data.batch_size=128

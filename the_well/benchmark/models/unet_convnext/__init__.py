@@ -160,6 +160,7 @@ def _make_warp_block_unet_convnext(
     disp_net_branched: bool,
     max_disp: float | None,
     warp_hidden_dim: int,
+    skip_output_norm: bool = False,
 ) -> nn.Module:
     if max_disp is not None:
         warp_max = float(max_disp)
@@ -174,6 +175,7 @@ def _make_warp_block_unet_convnext(
             max_disp=warp_max,
             use_norm=True,
             disp_net_branched=disp_net_branched,
+            skip_output_norm=skip_output_norm,
         )
     if n_spatial_dims == 3:
         return MultiHeadWarpBlock3d(
@@ -184,6 +186,7 @@ def _make_warp_block_unet_convnext(
             max_disp=warp_max,
             use_norm=True,
             disp_net_branched=disp_net_branched,
+            skip_output_norm=skip_output_norm,
         )
     raise ValueError(
         f"Warp blocks require n_spatial_dims in (2, 3); got {n_spatial_dims}."
@@ -241,8 +244,8 @@ class Stage(nn.Module):
         return x
 
 
-class EncoderWarpFirstStage(nn.Module):
-    r"""First encoder stage: one warp **before** the ConvNeXt :class:`Block` stack, then downsample."""
+class EncoderStagePostWarp(nn.Module):
+    r"""Encoder :class:`Stage` (ConvNeXt blocks + downsample), then a :class:`MultiHeadWarpBlock`."""
 
     def __init__(
         self,
@@ -257,38 +260,38 @@ class EncoderWarpFirstStage(nn.Module):
         disp_net_branched: bool = True,
         max_disp: float | None = None,
         warp_hidden_dim: int = 16,
+        skip_output_norm: bool = False,
     ):
         super().__init__()
-        self.skip_proj = nn.Identity()
+        self.stage = Stage(
+            dim_in,
+            dim_out,
+            n_spatial_dims,
+            depth,
+            drop_path,
+            layer_scale_init_value,
+            mode="down",
+        )
         self.warp = _make_warp_block_unet_convnext(
             n_spatial_dims,
-            dim_in,
+            dim_out,
             spatial_resolution,
             num_heads,
             disp_net_branched,
             max_disp,
             warp_hidden_dim,
+            skip_output_norm=skip_output_norm,
         )
-        self.blocks = nn.ModuleList(
-            [
-                Block(dim_in, n_spatial_dims, drop_path, layer_scale_init_value)
-                for _ in range(depth)
-            ]
-        )
-        self.resample = Downsample(dim_in, dim_out, n_spatial_dims)
 
-    def forward(self, x):
-        x = self.skip_proj(x)
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, list]:
+        x = self.stage(x)
         x, d = self.warp(x)
         disps = [d] if d is not None else []
-        for block in self.blocks:
-            x = block(x)
-        x = self.resample(x)
         return x, disps
 
 
-class DecoderWarpLastStage(nn.Module):
-    r"""Last decoder stage: ConvNeXt :class:`Block` stack, then one warp, then upsample."""
+class DecoderStagePostWarp(nn.Module):
+    r"""Decoder :class:`Stage` (optional skip, ConvNeXt blocks + upsample), then a multi-head warp."""
 
     def __init__(
         self,
@@ -304,36 +307,34 @@ class DecoderWarpLastStage(nn.Module):
         disp_net_branched: bool = True,
         max_disp: float | None = None,
         warp_hidden_dim: int = 16,
+        skip_output_norm: bool = False,
     ):
         super().__init__()
-        if skip_project:
-            self.skip_proj = conv_modules[n_spatial_dims](2 * dim_in, dim_in, 1)
-        else:
-            self.skip_proj = nn.Identity()
-        self.blocks = nn.ModuleList(
-            [
-                Block(dim_in, n_spatial_dims, drop_path, layer_scale_init_value)
-                for _ in range(depth)
-            ]
+        self.stage = Stage(
+            dim_in,
+            dim_out,
+            n_spatial_dims,
+            depth,
+            drop_path,
+            layer_scale_init_value,
+            mode="up",
+            skip_project=skip_project,
         )
         self.warp = _make_warp_block_unet_convnext(
             n_spatial_dims,
-            dim_in,
+            dim_out,
             spatial_resolution,
             num_heads,
             disp_net_branched,
             max_disp,
             warp_hidden_dim,
+            skip_output_norm=skip_output_norm,
         )
-        self.resample = Upsample(dim_in, dim_out, n_spatial_dims)
 
-    def forward(self, x):
-        x = self.skip_proj(x)
-        for block in self.blocks:
-            x = block(x)
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, list]:
+        x = self.stage(x)
         x, d = self.warp(x)
         disps = [d] if d is not None else []
-        x = self.resample(x)
         return x, disps
 
 
@@ -416,13 +417,12 @@ class UNetConvNext(BaseModel):
 
 
 class UNetConvNextWarp(BaseModel):
-    """U-Net + ConvNeXt with warp only on the first encoder and last decoder stage.
+    """U-Net + ConvNeXt with one multi-head warp **after** each encoder and decoder :class:`Stage`.
 
-    The first encoder stage runs one warp **before** its ConvNeXt blocks; the last decoder stage
-    runs one warp **after** its blocks. Middle encoder/decoder stages and the neck use plain
-    :class:`Stage`. Forward returns ``(prediction, disps)`` like
-    :class:`~the_well.benchmark.models.deformer.DeformerFNO`. Only ``n_spatial_dims`` in ``{2, 3}``
-    is supported.
+    Each stage is ConvNeXt blocks then downsample (encoder) or upsample (decoder); the warp runs
+    on the stage output resolution and channel width. The neck remains a plain :class:`Stage`.
+    Forward returns ``(prediction, disps)`` like :class:`~the_well.benchmark.models.deformer.DeformerFNO`.
+    Only ``n_spatial_dims`` in ``{2, 3}`` is supported.
     """
 
     def __init__(
@@ -460,56 +460,36 @@ class UNetConvNextWarp(BaseModel):
             features, dim_out, kernel_size=3, padding=1
         )
         for i in range(stages):
-            if i == 0:
-                encoder.append(
-                    EncoderWarpFirstStage(
-                        encoder_dims[i],
-                        encoder_dims[i + 1],
-                        n_spatial_dims,
-                        spatial_resolution,
-                        blocks_per_stage,
-                        num_heads=num_heads,
-                        disp_net_branched=disp_net_branched,
-                        max_disp=max_disp,
-                        warp_hidden_dim=warp_hidden_dim,
-                    )
+            encoder.append(
+                EncoderStagePostWarp(
+                    encoder_dims[i],
+                    encoder_dims[i + 1],
+                    n_spatial_dims,
+                    spatial_resolution,
+                    blocks_per_stage,
+                    num_heads=num_heads,
+                    disp_net_branched=disp_net_branched,
+                    max_disp=max_disp,
+                    warp_hidden_dim=warp_hidden_dim,
+                    skip_output_norm=False,
                 )
-            else:
-                encoder.append(
-                    Stage(
-                        encoder_dims[i],
-                        encoder_dims[i + 1],
-                        n_spatial_dims,
-                        blocks_per_stage,
-                        mode="down",
-                    )
+            )
+            is_last_dec = i == stages - 1
+            decoder.append(
+                DecoderStagePostWarp(
+                    decoder_dims[i],
+                    decoder_dims[i + 1],
+                    n_spatial_dims,
+                    spatial_resolution,
+                    blocks_per_stage,
+                    skip_project=i != 0,
+                    num_heads=num_heads,
+                    disp_net_branched=disp_net_branched,
+                    max_disp=max_disp,
+                    warp_hidden_dim=warp_hidden_dim,
+                    skip_output_norm=is_last_dec,
                 )
-            if i == stages - 1:
-                decoder.append(
-                    DecoderWarpLastStage(
-                        decoder_dims[i],
-                        decoder_dims[i + 1],
-                        n_spatial_dims,
-                        spatial_resolution,
-                        blocks_per_stage,
-                        skip_project=i != 0,
-                        num_heads=num_heads,
-                        disp_net_branched=disp_net_branched,
-                        max_disp=max_disp,
-                        warp_hidden_dim=warp_hidden_dim,
-                    )
-                )
-            else:
-                decoder.append(
-                    Stage(
-                        decoder_dims[i],
-                        decoder_dims[i + 1],
-                        n_spatial_dims,
-                        blocks_per_stage,
-                        mode="up",
-                        skip_project=i != 0,
-                    )
-                )
+            )
         self.encoder = nn.ModuleList(encoder)
         self.neck = Stage(
             encoder_dims[-1],

@@ -6,9 +6,7 @@ defaults:
   - /lr_scheduler: step_lr
 
 
-data:
-  val_frequency: 5
-  rollout_val_frequency: 50
+
 
 trainer:
   loss_fn:

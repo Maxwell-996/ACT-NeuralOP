@@ -29,6 +29,7 @@ WELL_DATASETS = [
     "viscoelastic_instability",
     "darcy_flow",
     "diffusion_reaction",
+    "shallow_water",
 ]
 
 

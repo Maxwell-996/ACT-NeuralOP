@@ -693,24 +693,24 @@ class Trainer:
                     )
                     self.best_val_loss = val_loss
             # Check if time for expensive validation - periodic or final
-            if epoch % self.rollout_val_frequency == 0 or (epoch == self.max_epoch):
-                logger.info(
-                    f"Epoch {epoch}/{self.max_epoch}: starting rollout validation"
-                )
-                rollout_val_loss, rollout_val_loss_dict = self.validation_loop(
-                    rollout_val_dataloader,
-                    valid_or_test="rollout_valid",
-                    full=epoch == self.max_epoch,
-                    epoch=epoch,
-                )
-                logger.info(
-                    f"Epoch {epoch}/{self.max_epoch}: avg rollout validation loss {rollout_val_loss}"
-                )
-                rollout_val_loss_dict |= {
-                    "rollout_valid": rollout_val_loss,
-                    "epoch": epoch,
-                }
-                self._wandb_log(rollout_val_loss_dict, step=epoch)
+            # if epoch % self.rollout_val_frequency == 0 or (epoch == self.max_epoch):
+            #     logger.info(
+            #         f"Epoch {epoch}/{self.max_epoch}: starting rollout validation"
+            #     )
+            #     rollout_val_loss, rollout_val_loss_dict = self.validation_loop(
+            #         rollout_val_dataloader,
+            #         valid_or_test="rollout_valid",
+            #         full=epoch == self.max_epoch,
+            #         epoch=epoch,
+            #     )
+            #     logger.info(
+            #         f"Epoch {epoch}/{self.max_epoch}: avg rollout validation loss {rollout_val_loss}"
+            #     )
+            #     rollout_val_loss_dict |= {
+            #         "rollout_valid": rollout_val_loss,
+            #         "epoch": epoch,
+            #     }
+            #     self._wandb_log(rollout_val_loss_dict, step=epoch)
 
             if self._is_primary_process():
                 elapsed = time.time() - t_run_start
@@ -738,17 +738,17 @@ class Trainer:
             full=True,
             epoch=epoch + 1000,  # Just use this to flag test
         )
-        rollout_test_loss, rollout_test_logs = self.validation_loop(
-            rollout_test_dataloader,
-            valid_or_test="rollout_test",
-            full=True,
-            epoch=epoch + 1000,  # Just use this to flag test
-        )
-        test_logs |= rollout_test_logs
+        # rollout_test_loss, rollout_test_logs = self.validation_loop(
+        #     rollout_test_dataloader,
+        #     valid_or_test="rollout_test",
+        #     full=True,
+        #     epoch=epoch + 1000,  # Just use this to flag test
+        # )
+        # test_logs |= rollout_test_logs
         logger.info(f"Test loss {test_loss}")
         test_logs |= {
             "test": test_loss,
-            "rollout_test": rollout_test_loss,
+            # "rollout_test": rollout_test_loss,
             "epoch": epoch,
         }
         self._wandb_log(test_logs, step=epoch)
