@@ -4,9 +4,7 @@ The Well-based training code for Adaptive Coordinate Transforms (ACT) neural ope
 
 ## Workflow
 
-<embed src="workflow.pdf" type="application/pdf" width="100%" height="720px" />
-
-
+![ACT workflow](workflow.png)
 
 ## Setup
 
