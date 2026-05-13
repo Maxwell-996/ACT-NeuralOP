@@ -1,3 +1,0 @@
-_target_: the_well.benchmark.optim.schedulers.BenchmarkStepLR
-step_size: 50
-gamma: 0.5
