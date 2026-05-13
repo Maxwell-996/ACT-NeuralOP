@@ -4,7 +4,7 @@ The Well-based training code for Adaptive Coordinate Transforms (ACT) neural ope
 
 ## Workflow
 
-![ACT workflow](workflow.png)
+![ACT workflow](assets/workflow.png)
 
 ## Setup
 
@@ -57,17 +57,7 @@ Vanilla baseline:
 CONDA_NO_PLUGINS=true conda run -n thewell python benchmark/train.py experiment=vanilla_fno server=local
 ```
 
-Useful overrides:
 
-```bash
-trainer.epochs=100
-data_workers=4
-data.batch_size=8
-optimizer.lr=5e-4
-model.use_act=true
-model.max_disp=0.5
-experiment_dir=experiments
-```
 
 Print config only:
 
@@ -78,14 +68,6 @@ CONDA_NO_PLUGINS=true conda run -n thewell python benchmark/train.py experiment=
 ## Slurm Example
 
 ```bash
-#!/bin/bash -l
-#SBATCH -p gpu
-#SBATCH --ntasks-per-node=1
-#SBATCH --gpus-per-node=1
-#SBATCH --cpus-per-gpu=32
-#SBATCH -t 10:00:00
-#SBATCH --output=training-%j.log
-#SBATCH -J "act_training"
 
 source /opt/software/anaconda3/etc/profile.d/conda.sh
 conda activate thewell
