@@ -206,7 +206,7 @@ def configure_experiment(
             )
         # resume = True
     elif len(config_file) > 0:
-        logger.log(f"Config override provided, using config file {config_file}")
+        logger.info(f"Config override provided, using config file {config_file}")
     elif validation_mode:
         raise ValueError(
             f"Validation mode enabled but no checkpoint provided or found in {experiment_folder}."

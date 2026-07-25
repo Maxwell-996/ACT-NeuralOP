@@ -30,6 +30,8 @@ WELL_DATASETS = [
     "darcy_flow",
     "diffusion_reaction",
     "shallow_water",
+    "ns",
+    "darcy",
 ]
 
 

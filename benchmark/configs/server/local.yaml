@@ -1,4 +1,4 @@
 # @package _global_
 data:
-  well_base_path: "/data/maxwell"
+  well_base_path: "/media/home/lizhonghao/act/ACT-NeuralOP/data_root"
 experiment_dir: "experiments/"
